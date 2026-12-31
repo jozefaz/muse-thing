@@ -1,0 +1,10 @@
+# USB host mode: take a DHCP lease on a USB Ethernet adapter so Muse cloud
+# calls work while the OTG port is in host role (needed for a USB DAC).
+# Does not match the gadget interface (uncm*), so device-mode networking
+# stays owned by the BSP's 11-usb-ncm.network.
+[Match]
+Name=en* eth* usb*
+
+[Network]
+DHCP=yes
+IPv6AcceptRA=yes

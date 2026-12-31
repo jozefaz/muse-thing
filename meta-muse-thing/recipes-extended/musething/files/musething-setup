@@ -1,0 +1,4 @@
+#!/bin/sh
+# Store a Muse setup token or show pairing status without touching the web UI.
+export PYTHONPATH=/usr/lib/musething${PYTHONPATH:+:$PYTHONPATH}
+exec /usr/bin/python3 -m musething.setup "$@"

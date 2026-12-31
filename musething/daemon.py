@@ -1,0 +1,813 @@
+"""Muse Thing daemon: call state machine, inputs, dashboard data and events."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from pathlib import Path
+
+from . import __version__
+from .audio import AlsaMic, MicError, SimMic, list_playback_devices, resolve_output
+from .input import EvdevInput
+from .settings import CHOICES, TABS, SettingsError, SettingsStore
+from .system_info import NetworkMonitor, read_system
+from .voice import (
+    AudioChunk,
+    CallHooks,
+    InputSuppressed,
+    PairingController,
+    PlaybackFlushed,
+    RealMuseBackend,
+    ResponseDone,
+    ResponseStarted,
+    SimMuseBackend,
+    TranscriptDelta,
+    TranscriptDone,
+    VoiceError,
+    Working,
+    read_muse_status,
+)
+
+log = logging.getLogger("musething.daemon")
+
+MAX_TRANSCRIPT = 80
+
+_PHASE_LABELS = {
+    "idle": "idle",
+    "starting": "starting",
+    "listening": "listening",
+    "thinking": "thinking",
+    "speaking": "speaking",
+}
+
+
+def describe_end_reason(reason: str | None) -> str:
+    """Turn a VoiceCall termination reason into a short line for the UI."""
+    if not reason:
+        return "Call ended."
+    return {
+        "user": "Call ended.",
+        "idle_timeout": "Call ended after a quiet pause.",
+        "overall_timeout": "Call reached its time limit.",
+        "remote_end": "Muse ended the call.",
+        "no_speech": "Call ended: no speech detected.",
+        "error": "Call failed.",
+    }.get(reason, f"Call ended ({reason.replace('_', ' ')}).")
+
+
+class Hub:
+    """Fan out JSON messages to Server-Sent Events clients."""
+
+    def __init__(self) -> None:
+        self._queues: set[asyncio.Queue] = set()
+
+    def subscribe(self) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=128)
+        self._queues.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue) -> None:
+        self._queues.discard(queue)
+
+    def publish(self, message: dict) -> None:
+        try:
+            payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
+        except (TypeError, ValueError):
+            log.exception("could not encode event %r", message.get("type"))
+            return
+        for queue in list(self._queues):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
+    def client_count(self) -> int:
+        return len(self._queues)
+
+
+class MuseThingDaemon:
+    """Owns all runtime state for one Muse Thing device or simulator."""
+
+    def __init__(
+        self,
+        *,
+        sim: bool = False,
+        state_dir: Path,
+        enable_probes: bool = True,
+        backend=None,
+        mic=None,
+    ) -> None:
+        self.sim = bool(sim)
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.started_mono = time.monotonic()
+        self.loop = asyncio.get_running_loop()
+
+        self.store = SettingsStore(self.state_dir / "settings.json")
+        self.settings = self.store.settings
+
+        if self.sim:
+            self.mic = mic if mic is not None else SimMic()
+            self.backend = backend if backend is not None else SimMuseBackend()
+            self._devices: list[dict] = []
+        else:
+            self.mic = mic if mic is not None else AlsaMic(
+                device=self.settings.mic_device,
+                channels=self.settings.mic_channels,
+                rate=self.settings.mic_rate,
+                gain_db=self.settings.mic_gain_db,
+            )
+            self.backend = backend if backend is not None else RealMuseBackend()
+            self._devices = list_playback_devices()
+        self.mic.muted = bool(self.settings.mic_muted)
+        self.mic.bind_loop(self.loop)
+
+        self.hub = Hub()
+        self.tab = "home"
+        self.transcript: list[dict] = []
+        self._next_entry_id = 1
+        self._bubbles: dict[str, dict] = {}
+
+        self._call_task: asyncio.Task | None = None
+        self._call_gen = 0
+        self._active = False
+        self._ready = False
+        self._working = False
+        self._speaking_until = 0.0
+        self._started_at: float | None = None
+        self._ready_at: float | None = None
+        self._ended_at: float | None = None
+        self._reason: str | None = None
+        self._error: str | None = None
+        self._error_code: str | None = None
+        self._stop_reason: str | None = None
+        self._last_phase = "idle"
+        self._last_meter_key = None
+        self._output_error: str | None = None
+
+        self._muse = read_muse_status(self.sim)
+        self.pairing = PairingController(self.loop, self._pairing_changed, sim=self.sim)
+        self.net = NetworkMonitor() if enable_probes else None
+        self._network_initial = {
+            "online": None,
+            "iface": None,
+            "ip": None,
+            "usb": False,
+            "usb_ip": None,
+            "checked_at": None,
+        }
+        self._system = read_system()
+
+        self._input: EvdevInput | None = None
+        self._ticker_task: asyncio.Task | None = None
+        self._bg: set[asyncio.Task] = set()
+        self._started = False
+        self._last_pair_publish = 0.0
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    async def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        if self.net is not None:
+            self.net.start()
+        if not self.sim:
+            self._input = EvdevInput(self._on_input_event, self.loop)
+            self._input.start()
+        self._ticker_task = asyncio.create_task(self._ticker(), name="musething-ticker")
+
+    async def stop(self) -> None:
+        if self._ticker_task is not None:
+            self._ticker_task.cancel()
+            try:
+                await self._ticker_task
+            except asyncio.CancelledError:
+                pass
+            self._ticker_task = None
+        if self._active:
+            await self.end_call("user")
+        for task in list(self._bg):
+            task.cancel()
+        if self._bg:
+            await asyncio.gather(*list(self._bg), return_exceptions=True)
+        if self.net is not None:
+            await self.net.stop()
+        if self._input is not None:
+            self._input.stop()
+            self._input = None
+        if self.mic.active:
+            await asyncio.to_thread(self.mic.stop)
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg.add(task)
+
+        def done(finished: asyncio.Task) -> None:
+            self._bg.discard(finished)
+            if not finished.cancelled():
+                exc = finished.exception()
+                if exc is not None:
+                    log.error("background task failed: %s", exc)
+
+        task.add_done_callback(done)
+        return task
+
+    def _on_input_event(self, action: dict) -> None:
+        self._spawn(self.handle_input(action))
+
+    # ------------------------------------------------------------------
+    # Events / publishing
+    # ------------------------------------------------------------------
+    def toast(self, message: str, level: str = "info") -> None:
+        self.hub.publish({
+            "type": "toast",
+            "message": str(message)[:240],
+            "level": level if level in ("info", "warn", "error") else "info",
+        })
+
+    def publish_state(self) -> None:
+        self.hub.publish({"type": "state", "state": self.snapshot()})
+
+    def _publish_meter(self, force: bool = False) -> None:
+        meter = self.mic.meter()
+        key = (
+            round(float(meter["level"]), 2),
+            round(float(meter["dbfs"]), 0),
+            bool(meter["active"]),
+            bool(meter["muted"]),
+            meter["error"],
+        )
+        if not force and key == self._last_meter_key:
+            return
+        self._last_meter_key = key
+        self.hub.publish({"type": "meter", **meter})
+
+    # ------------------------------------------------------------------
+    # Transcript
+    # ------------------------------------------------------------------
+    def _add_entry(self, role: str, text: str, *, final: bool = True,
+                   response_id: str | None = None) -> dict:
+        entry = {
+            "id": self._next_entry_id,
+            "role": role,
+            "text": text,
+            "final": bool(final),
+            "interrupted": False,
+            "ts": time.time(),
+            "rid": response_id,
+        }
+        self._next_entry_id += 1
+        self.transcript.append(entry)
+        while len(self.transcript) > MAX_TRANSCRIPT:
+            removed = self.transcript.pop(0)
+            for key, value in list(self._bubbles.items()):
+                if value is removed:
+                    del self._bubbles[key]
+        return entry
+
+    def _remove_entry(self, entry: dict) -> None:
+        for index, existing in enumerate(self.transcript):
+            if existing is entry:
+                del self.transcript[index]
+                break
+
+    def _finalize_partial_bubbles(self, interrupted: bool) -> None:
+        for entry in list(self.transcript):
+            if entry["role"] == "muse" and not entry["final"]:
+                if not entry["text"]:
+                    self._remove_entry(entry)
+                else:
+                    entry["final"] = True
+                    if interrupted:
+                        entry["interrupted"] = True
+
+    def _last_reply(self) -> dict | None:
+        for entry in reversed(self.transcript):
+            if entry["role"] == "muse" and entry["text"]:
+                return {
+                    "text": entry["text"],
+                    "ts": entry["ts"],
+                    "final": entry["final"],
+                    "interrupted": entry["interrupted"],
+                }
+        return None
+
+    def _caption(self, phase: str) -> dict:
+        """Text caption for the Avatar: current Muse words or a short state line."""
+        reply = self._last_reply()
+        if not self._active:
+            if self._error:
+                return {
+                    "source": "error",
+                    "text": self._error,
+                    "live": False,
+                    "hint": False,
+                    "final": True,
+                    "interrupted": False,
+                }
+            if reply is not None:
+                return {
+                    "source": "muse",
+                    "text": reply["text"],
+                    "live": False,
+                    "hint": False,
+                    "final": bool(reply["final"]),
+                    "interrupted": bool(reply["interrupted"]),
+                }
+            return {
+                "source": "state",
+                "text": "Press the dial and just talk.",
+                "live": False,
+                "hint": True,
+                "final": True,
+                "interrupted": False,
+            }
+        if (
+            reply is not None
+            and self._started_at is not None
+            and reply["ts"] >= self._started_at
+        ):
+            interrupted = bool(reply["interrupted"])
+            return {
+                "source": "muse",
+                "text": reply["text"],
+                "live": bool(
+                    not interrupted and (not reply["final"] or phase == "speaking")
+                ),
+                "hint": False,
+                "final": bool(reply["final"]),
+                "interrupted": interrupted,
+            }
+        if phase == "starting":
+            text = "Connecting to Muse…"
+        elif phase == "listening":
+            text = (
+                "Microphone is muted. Press M to unmute."
+                if self.mic.muted
+                else "Listening…"
+            )
+        elif phase == "thinking":
+            text = "Thinking…"
+        else:
+            text = "Muse is answering…"
+        live = phase in ("thinking", "speaking") or (
+            phase == "listening" and not self.mic.muted
+        )
+        return {
+            "source": "state",
+            "text": text,
+            "live": live,
+            "hint": True,
+            "final": False,
+            "interrupted": False,
+        }
+
+    # ------------------------------------------------------------------
+    # Call state machine
+    # ------------------------------------------------------------------
+    def _phase(self) -> str:
+        if not self._active:
+            return "idle"
+        if not self._ready:
+            return "starting"
+        if time.monotonic() < self._speaking_until:
+            return "speaking"
+        if self._working:
+            return "thinking"
+        return "listening"
+
+    def _update_phase(self) -> None:
+        phase = self._phase()
+        if phase != self._last_phase:
+            self._last_phase = phase
+            self.publish_state()
+
+    def _fail_preflight(self, message: str, code: str) -> None:
+        self._error = message
+        self._error_code = code
+        self._reason = "error"
+        self._ended_at = time.time()
+        self._active = False
+        self._ready = False
+        self._working = False
+        self._speaking_until = 0.0
+        self._last_phase = "idle"
+        self._add_entry("system", f"Call failed: {message}")
+        self._bubbles.clear()
+        self.toast(message, "error")
+        self.publish_state()
+
+    async def toggle_call(self) -> None:
+        if self._active:
+            await self.end_call("user")
+        else:
+            await self.start_call()
+
+    async def start_call(self) -> None:
+        if self._active:
+            return
+        if self.pairing.is_open() or self.pairing.is_busy():
+            self._fail_preflight("Pairing is open. Finish pairing first.", "pairing_busy")
+            return
+        if not self.sim:
+            self.refresh_muse_status()
+            if not self._muse.get("paired"):
+                message = self._muse.get("problem") or (
+                    "Not paired yet. Add an SDK token and pair in Settings."
+                )
+                self._fail_preflight(message, "not_paired")
+                return
+
+        self._call_gen += 1
+        gen = self._call_gen
+        now = time.time()
+        self._active = True
+        self._ready = False
+        self._working = False
+        self._speaking_until = 0.0
+        self._output_error = None
+        self._error = None
+        self._error_code = None
+        self._reason = None
+        self._started_at = now
+        self._ready_at = None
+        self._ended_at = None
+        self._stop_reason = None
+        self._bubbles.clear()
+        self._last_phase = "starting"
+        self.publish_state()
+        self._call_task = asyncio.create_task(self._run_call(gen), name="musething-call")
+
+    async def end_call(self, reason: str = "user") -> None:
+        if not self._active:
+            return
+        self._stop_reason = reason
+        task = self._call_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("call task raised during shutdown")
+
+    async def _run_call(self, gen: int) -> None:
+        reason: str | None = None
+        error: str | None = None
+        code: str | None = None
+        try:
+            await asyncio.to_thread(self.mic.start)
+            hooks = CallHooks(self, gen)
+            reason = await self.backend.run(mic=self.mic, settings=self.settings, hooks=hooks)
+        except asyncio.CancelledError:
+            reason = self._stop_reason or "user"
+        except VoiceError as exc:
+            error, code, reason = exc.message, exc.code, "error"
+        except MicError as exc:
+            error, code, reason = str(exc), "mic", "error"
+        except Exception as exc:
+            log.exception("voice call failed")
+            detail = str(exc).strip()
+            error = f"Voice call failed ({type(exc).__name__})" + (
+                f": {detail[:140]}" if detail else "."
+            )
+            code, reason = "internal", "error"
+        finally:
+            try:
+                await asyncio.to_thread(self.mic.stop)
+            except Exception:
+                log.warning("microphone stop failed", exc_info=True)
+            if gen == self._call_gen:
+                self._active = False
+                self._ready = False
+                self._working = False
+                self._speaking_until = 0.0
+                self._ended_at = time.time()
+                self._finalize_partial_bubbles(interrupted=True)
+                if error is not None:
+                    self._error = error
+                    self._error_code = code
+                    self._reason = "error"
+                else:
+                    self._reason = reason or self._stop_reason or "remote_end"
+                self._bubbles.clear()
+                self._last_phase = "idle"
+                if self._error:
+                    self._add_entry("system", f"Call failed: {self._error}")
+                    self.toast(self._error, "error")
+                else:
+                    self._add_entry("system", describe_end_reason(self._reason))
+                self.refresh_muse_status()
+                self._publish_meter(force=True)
+                self.publish_state()
+
+    def call_ready(self, gen: int) -> None:
+        if gen != self._call_gen or not self._active or self._ready:
+            return
+        self._ready = True
+        self._ready_at = time.time()
+        self._add_entry("system", "Conversation started")
+        self._last_phase = self._phase()
+        self.publish_state()
+
+    def output_failed(self, gen: int, message: str) -> None:
+        if gen != self._call_gen:
+            return
+        clean = (message or "Audio output failed.").strip()[:180]
+        if clean == self._output_error:
+            return
+        self._output_error = clean
+        self.toast("Speaker unavailable. Continuing with text only.", "warn")
+        self.publish_state()
+
+    def voice_event(self, gen: int, event) -> None:
+        if gen != self._call_gen or not self._active:
+            return
+        if isinstance(event, TranscriptDelta):
+            if not event.text:
+                return
+            rid = event.response_id or ""
+            entry = self._bubbles.get(rid)
+            if entry is None:
+                self._finalize_partial_bubbles(interrupted=False)
+                entry = self._add_entry("muse", "", final=False, response_id=event.response_id)
+                self._bubbles[rid] = entry
+            entry["text"] += event.text
+            self.publish_state()
+        elif isinstance(event, TranscriptDone):
+            rid = event.response_id or ""
+            entry = self._bubbles.get(rid)
+            text = event.text or ""
+            if entry is None:
+                self._finalize_partial_bubbles(interrupted=False)
+                if text:
+                    entry = self._add_entry("muse", text, final=True, response_id=event.response_id)
+                    self._bubbles[rid] = entry
+            else:
+                if text:
+                    entry["text"] = text
+                entry["final"] = True
+                if not entry["text"]:
+                    self._remove_entry(entry)
+                    self._bubbles.pop(rid, None)
+            self.publish_state()
+        elif isinstance(event, ResponseStarted):
+            pass
+        elif isinstance(event, ResponseDone):
+            pass
+        elif isinstance(event, AudioChunk):
+            if event.pcm:
+                tail = 0.25 if self.sim else 0.45
+                until = time.monotonic() + len(event.pcm) / 48000.0 + tail
+                if until > self._speaking_until:
+                    self._speaking_until = until
+                self._update_phase()
+        elif isinstance(event, Working):
+            self._working = bool(event.working)
+            self._update_phase()
+        elif isinstance(event, PlaybackFlushed):
+            ids = {rid or "" for rid in event.response_ids}
+            changed = False
+            for key in list(self._bubbles):
+                if key not in ids:
+                    continue
+                entry = self._bubbles.pop(key)
+                if not any(existing is entry for existing in self.transcript):
+                    continue
+                if not entry["text"]:
+                    self._remove_entry(entry)
+                elif not entry["final"]:
+                    entry["final"] = True
+                    entry["interrupted"] = True
+                changed = True
+            if changed:
+                self.publish_state()
+        elif isinstance(event, InputSuppressed):
+            pass
+
+    # ------------------------------------------------------------------
+    # User actions
+    # ------------------------------------------------------------------
+    def set_tab(self, tab: str) -> None:
+        if tab not in TABS:
+            raise SettingsError("unknown tab")
+        if tab == self.tab:
+            return
+        self.tab = tab
+        self.publish_state()
+
+    def set_mute(self, muted: bool) -> None:
+        muted = bool(muted)
+        self.mic.muted = muted
+        if self.settings.mic_muted != muted:
+            self.settings.mic_muted = muted
+            try:
+                self.store.save()
+            except OSError as exc:
+                log.warning("could not save mute setting: %s", exc)
+        self._publish_meter(force=True)
+        self.publish_state()
+
+    def toggle_mute(self) -> None:
+        self.set_mute(not self.mic.muted)
+
+    def update_setting(self, key: str, value: object) -> object:
+        clean = self.store.update(key, value)
+        if key == "mic_gain_db":
+            self.mic.set_gain_db(float(clean))
+        self.publish_state()
+        return clean
+
+    async def start_pairing(self, force: bool = False) -> tuple[bool, str | None]:
+        if self._active:
+            message = "End the conversation before pairing."
+            self.toast(message, "warn")
+            return False, message
+        ok, message = self.pairing.start(force)
+        self.publish_state()
+        return ok, message
+
+    def refresh_muse_status(self) -> bool:
+        new = read_muse_status(self.sim)
+        if new != self._muse:
+            self._muse = new
+            return True
+        return False
+
+    def _pairing_changed(self) -> None:
+        self.refresh_muse_status()
+        self.publish_state()
+
+    async def handle_input(self, event: dict) -> None:
+        if not isinstance(event, dict):
+            return
+        etype = event.get("type")
+        if etype == "wheel":
+            delta = event.get("delta")
+            if isinstance(delta, bool) or not isinstance(delta, int):
+                return
+            delta = max(-4, min(4, delta))
+            if delta:
+                self.hub.publish({"type": "input", "action": "wheel", "delta": delta})
+        elif etype == "key":
+            name = event.get("name")
+            if name == "select":
+                await self.toggle_call()
+            elif name == "back":
+                if self._active:
+                    await self.end_call("user")
+                elif self.tab != "home":
+                    self.set_tab("home")
+            elif name == "mute":
+                self.toggle_mute()
+            elif name == "preset":
+                value = event.get("value")
+                if isinstance(value, bool) or not isinstance(value, int):
+                    return
+                if 1 <= value <= 4:
+                    self.set_tab(TABS[value - 1])
+
+    # ------------------------------------------------------------------
+    # Telemetry loop and snapshot
+    # ------------------------------------------------------------------
+    async def _ticker(self) -> None:
+        last_sys = time.monotonic()
+        last_muse = time.monotonic()
+        while True:
+            await asyncio.sleep(0.1)
+            now = time.monotonic()
+            phase = self._phase()
+            if phase != self._last_phase:
+                self._last_phase = phase
+                self.publish_state()
+            self._publish_meter()
+            if now - last_sys >= 5.0:
+                last_sys = now
+                self._system = read_system()
+                if not self.sim:
+                    devices = list_playback_devices()
+                    if devices != self._devices:
+                        self._devices = devices
+                self.publish_state()
+            if now - last_muse >= 10.0:
+                last_muse = now
+                if self.refresh_muse_status():
+                    self.publish_state()
+            if self.pairing.is_open() and now - self._last_pair_publish >= 1.0:
+                self._last_pair_publish = now
+                self.publish_state()
+
+    def snapshot(self) -> dict:
+        now_epoch = time.time()
+        now_mono = time.monotonic()
+        phase = self._phase()
+        mic_meter = self.mic.meter()
+        if self.sim:
+            mic_info = {
+                "kind": self.mic.kind,
+                "device": "Simulator",
+                "channels": 1,
+                "rate": 24000,
+                "gain_db": 0.0,
+                "available": True,
+            }
+            output = {
+                "selected": "none",
+                "resolved": None,
+                "kind": "sim",
+                "label": "Simulator (no speaker)",
+                "error": self._output_error,
+                "text_only": True,
+                "devices": [],
+            }
+        else:
+            mic_info = {
+                "kind": self.mic.kind,
+                "device": self.settings.mic_device,
+                "channels": self.settings.mic_channels,
+                "rate": self.settings.mic_rate,
+                "gain_db": self.settings.mic_gain_db,
+                "available": self.mic.available,
+            }
+            choice = resolve_output(self.settings.output_device, self._devices)
+            output = {
+                "selected": self.settings.output_device,
+                "resolved": choice.get("id"),
+                "kind": choice.get("kind"),
+                "label": choice.get("label"),
+                "error": self._output_error,
+                "text_only": choice.get("kind") == "none" or bool(self._output_error),
+                "devices": [
+                    {"id": device["id"], "label": device["label"]}
+                    for device in self._devices
+                ],
+            }
+        network = self.net.snapshot() if self.net is not None else dict(self._network_initial)
+        input_info = {
+            "mode": "sim" if self.sim else "evdev",
+            "devices": self._input.snapshot() if self._input is not None else [],
+        }
+        system = dict(self._system)
+        if self.sim:
+            system["model"] = "Simulator"
+        call = {
+            "active": self._active,
+            "starting": self._active and not self._ready,
+            "ready": self._ready,
+            "phase": phase,
+            "muted": bool(self.mic.muted),
+            "working": self._working,
+            "reason": self._reason,
+            "reason_text": describe_end_reason(self._reason) if self._reason else None,
+            "error": self._error,
+            "error_code": self._error_code,
+            "started_at": self._started_at,
+            "ready_at": self._ready_at,
+            "ended_at": self._ended_at,
+            "elapsed_s": (
+                round(max(0.0, now_epoch - self._started_at), 1)
+                if self._active and self._started_at else None
+            ),
+        }
+        return {
+            "service": "musething",
+            "version": __version__,
+            "mode": "sim" if self.sim else "device",
+            "sim": self.sim,
+            "now": now_epoch,
+            "uptime_s": round(now_mono - self.started_mono, 1),
+            "tab": self.tab,
+            "call": call,
+            "muse": dict(self._muse),
+            "pairing": {**self.pairing.snapshot(), "simulated": self.sim},
+            "audio": {
+                "mic": {**mic_meter, **mic_info},
+                "output": output,
+                "muted": bool(self.mic.muted),
+            },
+            "input": input_info,
+            "network": network,
+            "system": system,
+            "settings": {
+                "mic_gain_db": self.settings.mic_gain_db,
+                "mic_threshold": self.settings.mic_threshold,
+                "idle_timeout_s": self.settings.idle_timeout_s,
+                "overall_timeout_s": self.settings.overall_timeout_s,
+                "output_device": self.settings.output_device,
+            },
+            "choices": CHOICES,
+            "transcript": [dict(entry) for entry in self.transcript],
+            "last_reply": self._last_reply(),
+            "caption": self._caption(phase),
+        }
+

@@ -1,0 +1,152 @@
+"""Persistent settings for the Muse Thing daemon."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import tempfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+log = logging.getLogger("musething.settings")
+
+TABS = ("home", "chat", "face", "settings")
+
+MIC_GAIN_CHOICES = (0.0, 6.0, 12.0, 18.0)
+MIC_THRESHOLD_CHOICES = (0, 300, 800)
+IDLE_TIMEOUT_CHOICES = (30, 60, 90, 180, 300)
+
+CHOICES = {
+    "mic_gain_db": list(MIC_GAIN_CHOICES),
+    "mic_threshold": list(MIC_THRESHOLD_CHOICES),
+    "idle_timeout_s": list(IDLE_TIMEOUT_CHOICES),
+}
+
+_OUTPUT_RE = re.compile(r"^plughw:\d+,\d+$")
+
+
+class SettingsError(ValueError):
+    """A settings change that the daemon refuses."""
+
+
+@dataclass
+class Settings:
+    mic_device: str = "hw:0,0"
+    mic_channels: int = 4
+    mic_rate: int = 16000
+    mic_gain_db: float = 0.0
+    mic_threshold: int = 0  # 0 = open gate, higher = drops quieter frames
+    idle_timeout_s: int = 90
+    overall_timeout_s: int = 3600
+    output_device: str = "auto"  # "auto", "none", or "plughw:CARD,DEV"
+    mic_muted: bool = False
+
+    def apply_dict(self, data: object) -> None:
+        """Load known values from saved JSON, keeping defaults for the rest."""
+        if not isinstance(data, dict):
+            return
+        for key, value in data.items():
+            if key not in self.__dataclass_fields__:
+                continue
+            try:
+                if key == "output_device":
+                    validate_setting(key, value)
+                elif key in CHOICES:
+                    validate_setting(key, value)
+                elif key == "mic_muted":
+                    if not isinstance(value, bool):
+                        raise SettingsError("mic_muted must be true or false")
+                elif key in ("mic_channels", "mic_rate", "overall_timeout_s"):
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        raise SettingsError(f"{key} must be an integer")
+                    if value <= 0:
+                        raise SettingsError(f"{key} must be positive")
+                elif key == "mic_device":
+                    if not isinstance(value, str) or not value.strip():
+                        raise SettingsError("mic_device must be a non-empty string")
+                setattr(self, key, value)
+            except SettingsError as exc:
+                log.warning("ignoring saved setting %s: %s", key, exc)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def validate_setting(key: str, value: object) -> object:
+    """Validate and normalize one user-changeable setting."""
+    if key == "mic_gain_db":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SettingsError("mic_gain_db must be a number")
+        value = float(value)
+        if value not in MIC_GAIN_CHOICES:
+            raise SettingsError("mic_gain_db is not an allowed choice")
+        return value
+    if key == "mic_threshold":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SettingsError("mic_threshold must be an integer")
+        if value not in MIC_THRESHOLD_CHOICES:
+            raise SettingsError("mic_threshold is not an allowed choice")
+        return value
+    if key == "idle_timeout_s":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SettingsError("idle_timeout_s must be an integer")
+        if value not in IDLE_TIMEOUT_CHOICES:
+            raise SettingsError("idle_timeout_s is not an allowed choice")
+        return value
+    if key == "output_device":
+        if not isinstance(value, str):
+            raise SettingsError("output_device must be a string")
+        if value in ("auto", "none") or _OUTPUT_RE.fullmatch(value):
+            return value
+        raise SettingsError("output_device must be auto, none, or plughw:CARD,DEV")
+    raise SettingsError(f"setting {key!r} cannot be changed")
+
+
+class SettingsStore:
+    """Settings backed by a small JSON file written atomically with mode 0600."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.settings = Settings()
+        self.load()
+
+    def load(self) -> Settings:
+        self.settings = Settings()
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return self.settings
+        except OSError as exc:
+            log.warning("could not read settings: %s", exc)
+            return self.settings
+        try:
+            self.settings.apply_dict(json.loads(raw))
+        except ValueError:
+            log.warning("settings file is not valid JSON; using defaults")
+        return self.settings
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".settings-", dir=str(self.path.parent))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(self.settings.to_dict(), handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def update(self, key: str, value: object) -> object:
+        clean = validate_setting(key, value)
+        setattr(self.settings, key, clean)
+        self.save()
+        return clean

@@ -1,0 +1,23 @@
+[Unit]
+Description=Muse Thing voice daemon and faceplate server
+Documentation=https://github.com/facebookincubator/muse-gadget-sdk
+After=local-fs.target network.target bluetooth.target sound.target
+Wants=bluetooth.target
+RequiresMountsFor=/var/lib/musegadget /var/lib/musething
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/musethingd
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+StateDirectory=musething musegadget
+StateDirectoryMode=0700
+Environment=PYTHONUNBUFFERED=1
+KillMode=mixed
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
