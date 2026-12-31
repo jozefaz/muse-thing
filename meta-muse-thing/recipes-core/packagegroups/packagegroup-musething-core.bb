@@ -18,11 +18,13 @@ USB_HOST_NET_MODULES = " \
     kernel-module-ax88179-178a \
 "
 
+# BlueALSA (A2DP source) exposes a paired Bluetooth speaker as an ALSA PCM.
 RDEPENDS:${PN} = " \
     packagegroup-superbird-runtime \
     \
     musething \
     musegadget \
+    bluealsa \
     ${USB_HOST_NET_MODULES} \
     \
     mesa \

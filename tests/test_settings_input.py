@@ -102,6 +102,34 @@ class SettingsTests(unittest.TestCase):
         self.assertIsInstance(validate_setting("mic_gain_db", 6), float)
         self.assertEqual(validate_setting("output_device", "plughw:2,1"), "plughw:2,1")
         self.assertEqual(validate_setting("output_device", "none"), "none")
+        self.assertEqual(
+            validate_setting("output_device", " bt:aa:bb:cc:dd:ee:ff "),
+            "bt:AA:BB:CC:DD:EE:FF",
+        )
+
+    def test_bluetooth_output_setting_persists_canonical_id(self):
+        store = SettingsStore(self.path)
+        clean = store.update("output_device", "bt:aa:bb:cc:dd:ee:ff")
+        self.assertEqual(clean, "bt:AA:BB:CC:DD:EE:FF")
+        self.assertEqual(store.settings.output_device, "bt:AA:BB:CC:DD:EE:FF")
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(saved["output_device"], "bt:AA:BB:CC:DD:EE:FF")
+        again = SettingsStore(self.path)
+        self.assertEqual(again.settings.output_device, "bt:AA:BB:CC:DD:EE:FF")
+
+        for bad in (
+            "bt:",
+            "bt:AA:BB:CC:DD:EE",
+            "bt:AA:BB:CC:DD:EE:GG",
+            "bt:AA-BB-CC-DD-EE-FF",
+            "BT:AA:BB:CC:DD:EE:FF",
+            "bt:AA:BB:CC:DD:EE:FF; reboot",
+            123,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SettingsError):
+                    store.update("output_device", bad)
+        self.assertEqual(store.settings.output_device, "bt:AA:BB:CC:DD:EE:FF")
 
 
 class InputTests(unittest.TestCase):

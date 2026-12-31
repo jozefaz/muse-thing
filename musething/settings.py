@@ -10,6 +10,8 @@ import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .bluetooth_audio import bluetooth_output_id, is_bluetooth_output, mac_from_output_id
+
 log = logging.getLogger("musething.settings")
 
 TABS = ("home", "chat", "face", "settings")
@@ -40,7 +42,7 @@ class Settings:
     mic_threshold: int = 0  # 0 = open gate, higher = drops quieter frames
     idle_timeout_s: int = 90
     overall_timeout_s: int = 3600
-    output_device: str = "auto"  # "auto", "none", or "plughw:CARD,DEV"
+    output_device: str = "auto"  # "auto", "none", "plughw:CARD,DEV", or "bt:MAC"
     mic_muted: bool = False
 
     def apply_dict(self, data: object) -> None:
@@ -51,10 +53,8 @@ class Settings:
             if key not in self.__dataclass_fields__:
                 continue
             try:
-                if key == "output_device":
-                    validate_setting(key, value)
-                elif key in CHOICES:
-                    validate_setting(key, value)
+                if key == "output_device" or key in CHOICES:
+                    value = validate_setting(key, value)
                 elif key == "mic_muted":
                     if not isinstance(value, bool):
                         raise SettingsError("mic_muted must be true or false")
@@ -98,9 +98,16 @@ def validate_setting(key: str, value: object) -> object:
     if key == "output_device":
         if not isinstance(value, str):
             raise SettingsError("output_device must be a string")
-        if value in ("auto", "none") or _OUTPUT_RE.fullmatch(value):
-            return value
-        raise SettingsError("output_device must be auto, none, or plughw:CARD,DEV")
+        clean = value.strip()
+        if clean in ("auto", "none") or _OUTPUT_RE.fullmatch(clean):
+            return clean
+        if is_bluetooth_output(clean):
+            mac = mac_from_output_id(clean)
+            if mac is not None:
+                return bluetooth_output_id(mac)
+        raise SettingsError(
+            "output_device must be auto, none, plughw:CARD,DEV, or bt:ADDRESS"
+        )
     raise SettingsError(f"setting {key!r} cannot be changed")
 
 

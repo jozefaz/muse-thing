@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -46,6 +47,76 @@ class FailingBackend:
         raise VoiceError("Pairing required.", "not_paired")
 
 
+class FakeBluetooth:
+    """In-memory Bluetooth controller double for daemon tests."""
+
+    def __init__(self, devices=None, *, connect_result=(True, None), busy=False, connecting=False, name="Kitchen Speaker"):
+        self.devices = [dict(device) for device in (devices or [])]
+        self.connect_result = connect_result
+        self.busy = busy
+        self.connecting = connecting
+        self.name = name
+        self.on_connected = None
+        self.refresh_calls = 0
+        self.scans = 0
+        self.scan_result = (True, None)
+        self.connect_calls = []
+
+    def snapshot(self):
+        return {
+            "available": True,
+            "problem": None,
+            "scanning": False,
+            "busy": bool(self.busy or self.connecting),
+            "action": "connect" if self.connecting else None,
+            "pending_mac": None,
+            "devices": [dict(device) for device in self.devices],
+            "error": None,
+            "last_message": None,
+            "simulated": False,
+        }
+
+    def refresh(self):
+        self.refresh_calls += 1
+        return True
+
+    def is_busy(self):
+        return bool(self.busy or self.connecting)
+
+    def is_connecting(self):
+        return bool(self.connecting)
+
+    def start_scan(self):
+        self.scans += 1
+        return self.scan_result
+
+    def connect(self, mac):
+        self.connect_calls.append(mac)
+        ok, message = self.connect_result
+        if ok:
+            device = next((d for d in self.devices if d["mac"] == mac), None)
+            if device is not None:
+                device["paired"] = True
+                device["trusted"] = True
+                device["connected"] = True
+            if self.on_connected is not None:
+                self.on_connected(mac, self.name)
+        return ok, message
+
+
+def bt_device(mac="AA:BB:CC:DD:EE:FF", *, name="Kitchen Speaker", paired=True, connected=True):
+    return {
+        "id": "bt:" + mac,
+        "mac": mac,
+        "name": name,
+        "label": f"{name} (Bluetooth)",
+        "kind": "bluetooth",
+        "paired": paired,
+        "trusted": paired,
+        "connected": connected,
+    }
+
+
 async def next_message(queue, predicate, timeout=1.5):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -60,7 +131,7 @@ async def next_message(queue, predicate, timeout=1.5):
 
 
 class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
-    async def make_daemon(self, *, sim=True, backend=None, mic=None):
+    async def make_daemon(self, *, sim=True, backend=None, mic=None, bluetooth=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         daemon = MuseThingDaemon(
@@ -69,6 +140,7 @@ class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
             enable_probes=False,
             backend=backend,
             mic=mic,
+            bluetooth=bluetooth,
         )
         await daemon.start()
         self.addAsyncCleanup(daemon.stop)
@@ -324,6 +396,157 @@ class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(e["text"] == f"Answer {index}" for e in snap["transcript"]))
             self.assertEqual(snap["last_reply"]["text"], f"Answer {index}")
         self.assertGreaterEqual(len(daemon.snapshot()["transcript"]), 6)
+
+    async def test_bluetooth_routes_auto_and_falls_back_to_captions(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, connected=True)])
+        daemon, _ = await self.make_daemon(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        daemon._devices = [{
+            "id": "plughw:1,0", "kind": "device", "card": 1, "device": 0,
+            "label": "USB DAC (plughw:1,0)",
+        }]
+        self.assertGreaterEqual(fake.refresh_calls, 1)
+
+        snap = daemon.snapshot()
+        self.assertIn("bluetooth", snap)
+        self.assertTrue(snap["bluetooth"]["available"])
+        self.assertEqual([d["mac"] for d in snap["bluetooth"]["devices"]], [mac])
+        out = snap["audio"]["output"]
+        self.assertEqual((out["kind"], out["resolved"], out["connected"], out["text_only"]),
+                         ("bluetooth", "bt:" + mac, True, False))
+        self.assertEqual([d["id"] for d in out["devices"]], ["plughw:1,0", "bt:" + mac])
+        bt_entry = out["devices"][1]
+        self.assertEqual((bt_entry["kind"], bt_entry["mac"], bt_entry["connected"]),
+                         ("bluetooth", mac, True))
+
+        # Explicit connected Bluetooth output does not reconnect.
+        clean = daemon.update_setting("output_device", "bt:aa:bb:cc:dd:ee:ff")
+        self.assertEqual(clean, "bt:" + mac)
+        self.assertEqual(fake.connect_calls, [])
+        snap = daemon.snapshot()
+        self.assertEqual(snap["audio"]["output"]["selected"], "bt:" + mac)
+        self.assertEqual(snap["audio"]["output"]["kind"], "bluetooth")
+
+        # A disconnected selected speaker keeps captions as the fallback.
+        fake.devices[0]["connected"] = False
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["kind"], out["connected"], out["text_only"]),
+                         ("bluetooth", False, True))
+        self.assertEqual(out["label"], "Text only")
+
+        # Auto skips offline Bluetooth and falls back to the USB DAC.
+        daemon.update_setting("output_device", "auto")
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["kind"], out["resolved"], out["text_only"]),
+                         ("device", "plughw:1,0", False))
+
+        # Explicit Bluetooth that vanished from BlueZ also stays captions-only.
+        fake.devices[:] = []
+        daemon.update_setting("output_device", "bt:" + mac)
+        snap = daemon.snapshot()
+        out = snap["audio"]["output"]
+        self.assertEqual((out["kind"], out["connected"], out["text_only"]),
+                         ("bluetooth", False, True))
+        self.assertEqual(snap["bluetooth"]["devices"], [])
+
+    async def test_bluetooth_connect_success_saves_output_and_toasts(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, paired=True, connected=False)])
+        daemon, state_dir = await self.make_daemon(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        fake.on_connected = daemon._bluetooth_connected
+        queue = daemon.hub.subscribe()
+        clean = daemon.update_setting("output_device", "bt:aa:bb:cc:dd:ee:ff")
+        self.assertEqual(clean, "bt:" + mac)
+        self.assertEqual(fake.connect_calls, [mac])
+        self.assertEqual(
+            SettingsStore(state_dir / "settings.json").settings.output_device,
+            "bt:" + mac,
+        )
+        toast = await next_message(queue, lambda m: m["type"] == "toast", 1.0)
+        self.assertEqual(toast["level"], "info")
+        self.assertIn("Connected to Kitchen Speaker", toast["message"])
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["kind"], out["connected"], out["text_only"]),
+                         ("bluetooth", True, False))
+        daemon.hub.unsubscribe(queue)
+
+    async def test_bluetooth_connect_failure_warns_and_keeps_captions(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth(
+            [bt_device(mac, paired=True, connected=False)],
+            connect_result=(False, "The speaker did not connect."),
+        )
+        daemon, _ = await self.make_daemon(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        queue = daemon.hub.subscribe()
+        daemon.update_setting("output_device", "bt:" + mac)
+        self.assertEqual(fake.connect_calls, [mac])
+        toast = await next_message(queue, lambda m: m["type"] == "toast", 1.0)
+        self.assertEqual(toast["level"], "warn")
+        self.assertIn("did not connect", toast["message"])
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["connected"], out["text_only"]), (False, True))
+        daemon.hub.unsubscribe(queue)
+
+    async def test_bluetooth_actions_and_guards(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, paired=False, connected=False)])
+        daemon, _ = await self.make_daemon(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        self.assertEqual((await daemon.start_bluetooth_scan()), (True, None))
+        self.assertEqual(fake.scans, 1)
+        self.assertEqual(await daemon.connect_bluetooth("bad"),
+                         (False, "That is not a valid Bluetooth address."))
+        self.assertEqual(fake.connect_calls, [])
+        self.assertEqual(await daemon.connect_bluetooth(mac.lower()), (True, None))
+        self.assertEqual(fake.connect_calls, [mac])
+
+        # A connecting speaker blocks call start and Muse pairing.
+        fake.connecting = True
+        self.assertTrue(daemon.bluetooth.is_connecting())
+        await daemon.start_call()
+        snap = daemon.snapshot()
+        self.assertFalse(snap["call"]["active"])
+        self.assertEqual(snap["call"]["error_code"], "bluetooth_busy")
+        ok, message = await daemon.start_pairing()
+        self.assertFalse(ok)
+        self.assertIn("Bluetooth speaker setup", message)
+        fake.connecting = False
+
+        # Open Muse pairing blocks Bluetooth actions.
+        with mock.patch.object(daemon.pairing, "is_open", return_value=True):
+            ok, message = await daemon.start_bluetooth_scan()
+            self.assertFalse(ok)
+            self.assertIn("Muse pairing is open", message)
+            ok, message = await daemon.connect_bluetooth(mac)
+            self.assertFalse(ok)
+            self.assertIn("Muse pairing is open", message)
+        self.assertEqual(fake.scans, 1)
+        self.assertEqual(fake.connect_calls, [mac])
+
+        # An active conversation blocks scanning and connecting.
+        backend = ManualBackend()
+        active_bluetooth = FakeBluetooth([bt_device(mac)])
+        active, _ = await self.make_daemon(
+            sim=True, backend=backend, bluetooth=active_bluetooth
+        )
+        await active.start_call()
+        await asyncio.wait_for(backend.entered.wait(), 2.0)
+        ok, message = await active.start_bluetooth_scan()
+        self.assertFalse(ok)
+        self.assertIn("End the conversation", message)
+        ok, message = await active.connect_bluetooth(mac)
+        self.assertFalse(ok)
+        self.assertIn("End the conversation", message)
+        self.assertEqual(active_bluetooth.scans, 0)
+        self.assertEqual(active_bluetooth.connect_calls, [])
+        await active.end_call()
 
 
 if __name__ == "__main__":

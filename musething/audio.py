@@ -4,9 +4,10 @@ Microphones: the Car Thing exposes four PDM microphones as one ALSA capture
 device (S32_LE, 4 channels, 16 kHz).  Frames are downmixed, scaled to PCM16,
 resampled to the 24 kHz that Muse VoiceCall expects and cut into 40 ms frames.
 
-Speaker: the Car Thing has no built-in audio output.  When a USB DAC (or other
-ALSA playback device) is selected, reply PCM is written to ``aplay`` through a
-small pipe.  Otherwise replies are text-only and the output is discarded.
+Speaker: the Car Thing has no built-in audio output.  Reply PCM can play on a
+USB DAC (or other ALSA playback device) or a Bluetooth A2DP speaker through
+BlueALSA.  Both use ``aplay`` with a small pipe.  Otherwise, or if playback
+fails, replies are text-only and captions remain the fallback.
 """
 
 from __future__ import annotations
@@ -26,6 +27,11 @@ import time
 from collections import deque
 from pathlib import Path
 
+from .bluetooth_audio import (
+    bluealsa_device,
+    is_bluetooth_output,
+    mac_from_output_id,
+)
 from .settings import MIC_GAIN_CHOICES
 
 log = logging.getLogger("musething.audio")
@@ -977,6 +983,7 @@ def parse_asound_pcm(text: str, cards_text: str = "") -> list[dict]:
         card_name = cards.get(card) or (parts[0] if parts else f"Card {card}")
         devices.append({
             "id": ident,
+            "kind": "device",
             "card": card,
             "device": device,
             "label": f"{card_name} ({ident})",
@@ -999,14 +1006,36 @@ def list_playback_devices() -> list[dict]:
 
 
 def resolve_output(selected: str, devices: list[dict]) -> dict:
-    """Resolve the saved output setting to a device, none, or auto choice."""
+    """Resolve the saved output setting to Bluetooth, USB, none, or auto.
+
+    Auto prefers a connected Bluetooth speaker, then a USB DAC (any playback
+    card other than card 0), then any playback card, then captions only.
+    """
     by_id = {device["id"]: device for device in devices}
     if selected == "none":
         return {"kind": "none", "id": None, "label": "Text only"}
     if selected == "auto":
-        chosen = next((d for d in devices if d["card"] != 0), None)
+        bluetooth = next(
+            (
+                d for d in devices
+                if d.get("kind") == "bluetooth" and d.get("connected")
+            ),
+            None,
+        )
+        if bluetooth is not None:
+            return {
+                "kind": "bluetooth",
+                "id": bluetooth["id"],
+                "mac": bluetooth.get("mac") or mac_from_output_id(bluetooth["id"]),
+                "label": bluetooth["label"],
+                "connected": True,
+                "paired": bool(bluetooth.get("paired", True)),
+                "auto": True,
+            }
+        usb = [d for d in devices if d.get("kind") != "bluetooth"]
+        chosen = next((d for d in usb if d.get("card") != 0), None)
         if chosen is None:
-            chosen = devices[0] if devices else None
+            chosen = usb[0] if usb else None
         if chosen is None:
             return {"kind": "none", "id": None, "label": "Text only"}
         return {
@@ -1015,6 +1044,26 @@ def resolve_output(selected: str, devices: list[dict]) -> dict:
             "label": chosen["label"],
             "auto": True,
         }
+    if is_bluetooth_output(selected):
+        mac = mac_from_output_id(selected)
+        device = by_id.get(selected)
+        if device is not None:
+            return {
+                "kind": "bluetooth",
+                "id": selected,
+                "mac": device.get("mac") or mac,
+                "label": device["label"],
+                "connected": bool(device.get("connected")),
+                "paired": bool(device.get("paired", True)),
+            }
+        return {
+            "kind": "bluetooth",
+            "id": selected,
+            "mac": mac,
+            "label": f"Bluetooth speaker ({selected[3:]}) (not connected)",
+            "connected": False,
+            "paired": False,
+        }
     device = by_id.get(selected)
     if device is not None:
         return {"kind": "device", "id": selected, "label": device["label"]}
@@ -1022,8 +1071,20 @@ def resolve_output(selected: str, devices: list[dict]) -> dict:
 
 
 def make_output(choice: dict, on_fail=None):
-    """Build the layered output object for a resolved choice."""
-    if choice.get("kind") == "device" and choice.get("id"):
+    """Build the layered output object for a resolved choice.
+
+    A Bluetooth choice that is not connected returns a NullOutput, so captions
+    stay immediate instead of waiting for ``aplay`` to fail.  If a connected
+    speaker drops mid-reply, ResilientOutput catches the failure and the call
+    continues with captions.
+    """
+    kind = choice.get("kind")
+    if kind == "bluetooth" and choice.get("mac"):
+        if choice.get("connected") is False:
+            inner = NullOutput()
+        else:
+            inner = AplayOutput(bluealsa_device(choice["mac"]))
+    elif kind == "device" and choice.get("id"):
         inner = AplayOutput(str(choice["id"]))
     else:
         inner = NullOutput()

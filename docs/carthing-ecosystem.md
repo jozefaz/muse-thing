@@ -104,7 +104,7 @@ unresolved), and no Wi-Fi and no speaker.
 | BLE pairing | BlueZ, D-Bus, LE peripheral and GATT server | BCM/CYW radio, kernel `CONFIG_BT_LE=y`, `CONFIG_BT_HCIUART_BCM=y`, BlueZ 5.86 with BSP GATT LE-only patch, `python3-dbus` 1.4.0, `python3-pygobject` 3.56.1 | **Not verified on hardware** |
 | Network to Muse | HTTPS and WebSocket on port 443 | Device mode: USB CDC-NCM to a host with internet sharing. Host mode: USB Ethernet on a powered OTG hub | Not verified on hardware |
 | Microphone input | `VoiceCall` accepts any async source of 40 ms, 24 kHz mono PCM16 frames | PDM array via `arecord` on `hw:0,0` (S32_LE, 4 channels, 16 kHz), downmix, gain, resample | Not verified on hardware |
-| Speaker output | `VoiceCall` writes PCM to an output object with `queue_bytes`, `queued_bytes`, `write`, `flush` | No speaker. Muse replies show as live Avatar text captions; `aplay` to a USB DAC in host mode is optional. No Bluetooth audio yet | Captions host-tested in the UI; hardware and audio unverified |
+| Speaker output | `VoiceCall` writes PCM to an output object with `queue_bytes`, `queued_bytes`, `write`, `flush` | No speaker. Replies show as live Avatar text captions and can play on a Bluetooth A2DP speaker through BlueALSA, or on a USB DAC in host mode through `aplay`. Captions stay as fallback | Host-tested with a fake BlueZ backend and simulator UI; real BlueZ, BlueALSA, and audio hardware unverified |
 | Controls and screen | Not part of the SDK | evdev grab of buttons and wheel; Chromium kiosk on the 800×480 screen | Not verified on hardware |
 | Persistent state | `identity.json`, `pairing.json`, `sdk_token` in the state directory | Read-only root with `/var` on the `data` partition; `/var/lib/musegadget` persists | Designed, not tested on image |
 | SDK token | `mgst_...` from gadgets.muse.ai | `musething-setup --sdk-token` writes it with mode 0600 | Unit-tested |
@@ -130,25 +130,65 @@ unresolved), and no Wi-Fi and no speaker.
 - **BLE peripheral mode is unproven on this radio and BlueZ build.** This is
   the largest risk. Use the [pairing fallback](#pairing-fallback) if the Muse
   app cannot discover the Car Thing.
-- **No Wi-Fi and no speaker.** Muse cloud access and voice playback both
-  depend on what is connected to the single USB-C port. Device mode gives
-  network but no DAC; host mode gives a USB DAC (and USB Ethernet) but drops
-  the gadget network and USB SSH. Captions work in device mode. Audio over
-  Bluetooth (A2DP) is a later step; BlueZ in this image is set up for LE
-  pairing, not A2DP.
+- **No Wi-Fi and no speaker.** Muse cloud access and USB audio playback depend
+  on what is connected to the single USB-C port. Device mode gives network but
+  cannot host a DAC; host mode gives a USB DAC (and USB Ethernet) but drops the
+  gadget network and USB SSH. Captions work in device mode. Bluetooth audio is
+  now in the image through BlueALSA (A2DP source), so device mode can keep USB
+  networking and play on a Bluetooth speaker. The BSP BlueZ recipe enables A2DP
+  profiles, but BLE Muse pairing and classic A2DP sharing the same radio is
+  unverified on hardware.
+- **Bluetooth audio control is unverified against real BlueZ.** The daemon uses
+  `python3-dbus` and PyGObject to scan, pair (temporary NoInputNoOutput agent),
+  trust, and connect speakers. Host tests use a fake backend; the real backend
+  has only been syntax-checked because this workspace has no D-Bus service.
 - **512 MB RAM and a 516 MiB rootfs slot.** The prod image already carries
   Weston, Chromium, Mesa, and now Python, D-Bus, PyGObject, cryptography, and
   the SDK. Image size must be checked on the first real build.
 - **No wake word.** The SDK's wake-word library is not built in this image;
   calls start and end from the dial, Back, or the UI.
 
-### Next step: audio over Bluetooth
+### Bluetooth audio routing
 
-Call audio does not go to Bluetooth yet. Text captions are the default output on
-the Avatar. To add audio later, the image needs an A2DP sink and a way to route
-`VoiceCall` PCM to it (for example PipeWire or BlueALSA with BlueZ audio
-profiles). The image's BlueZ setup targets LE pairing, so prove BLE pairing on
-the Car Thing radio first, then check which Bluetooth roles the board supports.
+Muse Thing streams reply PCM to a Bluetooth speaker or headphones with BlueALSA.
+Car Thing must be the A2DP **source**; the speaker is the A2DP sink. The pinned
+`meta-openembedded` tree has `bluealsa_4.3.1.bb` in `meta-multimedia` at commit
+`420222862f5a6d95023b8f5f3b7e1808b2264ef9`. Its recipe builds `bluealsa` and
+`bluealsa-aplay`, enables `bluealsa.service` with default args
+`-p a2dp-source -p a2dp-sink`, installs the ALSA plugin, and leaves
+`bluealsa-aplay` disabled.
+
+Our layer adds `bluealsa` to `packagegroup-musething-core` and to the
+`musething` recipe dependencies (`python3-dbus` and `python3-pygobject` are also
+explicit). `musethingd.service` has `Wants=` and `After=bluealsa.service`. The
+BSP BlueZ recipe has A2DP profiles enabled and its bbappend only sets Class,
+Experimental, and KernelExperimental plus the BLE GATT patch; there is no
+BlueALSA bbappend.
+
+Routing details:
+
+- Paired or connected BlueZ audio devices appear in Settings → Bluetooth speaker.
+- `scan_bluetooth` starts discovery for about 8 seconds, then stops it and lists
+  A2DP sinks (Audio Sink UUID, Bluetooth audio class, or `audio-*` icon).
+- `connect_bluetooth` pairs an unpaired speaker with a temporary
+  `NoInputNoOutput` agent, sets `Trusted`, and connects. The daemon saves
+  `output_device = bt:AA:BB:CC:DD:EE:FF` after a successful connect.
+- The saved id maps to ALSA PCM
+  `bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp`, passed to the existing
+  `AplayOutput` (`aplay` with 160 ms buffer / 40 ms period).
+- Auto output prefers a connected Bluetooth speaker, then a non-card-0 ALSA
+  playback device, then card 0, then captions. Paired but disconnected Bluetooth
+  is not auto-selected.
+- Captions always stream. A selected disconnected speaker uses `NullOutput`
+  immediately; a mid-reply failure is caught by `ResilientOutput`, shows a
+  warning, and keeps captions and the call alive.
+- Scanning/connecting is blocked during a call and while the Muse pairing window
+  is open; call start is blocked while a speaker connect is in progress.
+
+Checks still needed on hardware: `systemctl status bluetooth bluealsa`, confirm
+`aplay -L` lists a BlueALSA PCM, pair a speaker, confirm audio plus captions,
+then turn the speaker off mid-reply and confirm fallback. Finally test BLE Muse
+pairing and A2DP playback together in both orders.
 
 ## How the SDK is imported and built
 
@@ -168,7 +208,8 @@ adds no Python recipes:
 | WebSocket | `python3-websockets` | 16.0 | oe-core `python3-websockets_16.0.bb` |
 | D-Bus (pairing) | `python3-dbus` | 1.4.0 | oe-core |
 | GLib (pairing) | `python3-pygobject` | 3.56.1 | oe-core |
-| Bluetooth | `bluez5` | 5.86 | oe-core plus BSP bbappend |
+| Bluetooth | `bluez5` | 5.86 | oe-core plus BSP bbappend (A2DP profiles enabled) |
+| Bluetooth audio | `bluealsa` | 4.3.1 | meta-openembedded `meta-multimedia` at pin `4202228` (`bluealsa-aplay` disabled) |
 | Certificates | `ca-certificates` | oe-core version | oe-core |
 | Audio tools | `alsa-utils-aplay` (ships `aplay` and `arecord`) | 1.2.15.2 | oe-core |
 
@@ -205,7 +246,12 @@ a Yocto build.
   token checks. `scripts/sdk-check.sh` (or `just sdk-check`) repeats this.
 - Checked the pinned oe-core recipe versions and package names listed in the
   table above by reading the files in the repositories at the exact BSP
-  commits.
+  commits, including `bluealsa_4.3.1.bb` in meta-multimedia (default args
+  include `-p a2dp-source`, service `bluealsa.service`, `bluealsa-aplay`
+  disabled).
+- Bluetooth tests cover MAC/output-id helpers, A2DP device filtering, and
+  `BluetoothAudioController` refresh/scan/connect behavior with a fake backend;
+  routing and caption fallback are covered in audio/daemon/server tests.
 
 ### Not verified
 
@@ -213,8 +259,12 @@ a Yocto build.
   bitbake). Recipe syntax, file references, and package names were checked by
   reading them against the pinned layers.
 - No Car Thing hardware was available. Boot, panel, touch, evdev grab, PDM
-  microphones, USB role switch, USB DAC playback, BLE advertising and pairing,
-  network, OTA, and state persistence across reboot are all untested on device.
+  microphones, USB role switch, USB DAC playback, Bluetooth A2DP playback, BLE
+  pairing plus A2DP coexistence, network, OTA, and state persistence across
+  reboot are all untested on device.
+- No real BlueZ D-Bus backend run was possible: this host lacks `dbus`, `gi`,
+  and a system bus, so the real backend is syntax-checked only. No BlueALSA
+  playback was tested here.
 - No real Muse cloud call was made. We have no SDK token, Muse account, or
   pairing.
 
@@ -240,8 +290,10 @@ a Yocto build.
 5. **State and service.** Check `systemctl status musethingd`, `journalctl -u
    musethingd`, `ls -la /var/lib/musegadget` (mode 0700 dir, 0600 files), and
    `curl -s http://127.0.0.1:8787/api/state`.
-6. **Bluetooth.** `systemctl status bluetooth superbird-bluetooth`,
-   `bluetoothctl show` (expect a controller and a peripheral role), then open
+6. **Bluetooth and BlueALSA.** `systemctl status bluetooth superbird-bluetooth
+   bluealsa`, `bluetoothctl show` (expect a controller and a peripheral role),
+   and `aplay -L | grep bluealsa`. Check that `bluealsa.service` starts with
+   `-p a2dp-source` and that adding it still fits the rootfs budget. Then open
    Settings → Muse pairing.
 
 ## Hardware checks to run once
@@ -255,13 +307,20 @@ a Yocto build.
 5. Speak a test question. Confirm the reply streams as a live caption under the
    Avatar on Face and Home (with the Live tag) and that the transcript appears
    in Chat (device mode is enough).
-6. Optional USB audio today: in host mode with a powered OTG hub, USB Ethernet,
-   and a USB DAC, speak again and confirm audio comes out of the DAC. Test
-   unplugging the DAC during a reply: the call should continue with captions
-   and a warning. Bluetooth audio is not part of this build.
-7. Press all four presets, the wheel, Back, the dial, and M. Each should act on
+6. Bluetooth audio: put a speaker in pairing mode, open Settings → Bluetooth
+   speaker, tap Scan, then Pair & use. Confirm the row shows Connected and
+   in use, the Home speaker card names the speaker, and a call's reply plays
+   from the speaker while captions still stream. Turn the speaker off during a
+   reply: the call should continue with captions and a warning, and the Home
+   card should show the speaker offline. Reconnect it and confirm audio returns.
+   Repeat once with BLE Muse pairing done after the speaker is connected to
+   check that A2DP and BLE pairing coexist on the radio.
+7. Optional USB audio: in host mode with a powered OTG hub, USB Ethernet, and a
+   USB DAC, speak again and confirm audio comes out of the DAC. Test unplugging
+   the DAC during a reply: the call should continue with captions and a warning.
+8. Press all four presets, the wheel, Back, the dial, and M. Each should act on
    the UI or the microphone. Mute should zero the microphone level.
-8. Test a 30-second silence to confirm the idle timeout, and a second call to
+9. Test a 30-second silence to confirm the idle timeout, and a second call to
    confirm re-use of the session code.
 
 ## Pairing fallback
@@ -306,7 +365,12 @@ checks for the token format and a matching identity; read it before running it.
   Bluetooth unit, `superbird-audio`, `superbird-usb-role`, BSP README).
 - Pinned openembedded-core and meta-openembedded trees at the commits in
   `kas/base.yml` (`42fa856a`, `42022286`): Python, cryptography, websockets,
-  dbus, pygobject, cffi, BlueZ, alsa-utils recipes.
+  dbus, pygobject, cffi, BlueZ, alsa-utils, and BlueALSA recipes.
+- BlueALSA recipe: <https://github.com/openembedded/meta-openembedded/blob/wrynose/meta-multimedia/recipes-multimedia/bluealsa/bluealsa_4.3.1.bb>.
+- BlueZ D-Bus API (`Device1`, `Adapter1`, `AgentManager1`) and BlueALSA PCM names:
+  <https://www.bluez.org/> and <https://github.com/arkq/bluez-alsa>.
+- Muse Thing implementation: `musething/bluetooth_audio.py`, `musething/audio.py`,
+  `musething/daemon.py`, `musething/settings.py`, and `web/app.js`.
 - Car Thing hardware: EDN teardown
   <https://www.edn.com/spotifys-car-thing-why-does-it-exist-is-the-crux-of-the-questioning>,
   NoFakeTech specification page <https://nofaketech.com/products/spotify-car-thing>,

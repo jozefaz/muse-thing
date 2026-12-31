@@ -8,6 +8,7 @@ import logging
 from urllib.parse import unquote, urlsplit
 
 from . import __version__, web_dir
+from .bluetooth_audio import normalize_mac
 from .daemon import MuseThingDaemon
 from .settings import SettingsError
 
@@ -274,8 +275,26 @@ class HttpServer:
             if not ok and message:
                 result["error"] = message
             return result
+        elif action == "scan_bluetooth":
+            ok, message = await daemon.start_bluetooth_scan()
+            result = {"ok": ok}
+            if not ok and message:
+                result["error"] = message
+            return result
+        elif action == "connect_bluetooth":
+            mac = normalize_mac(body.get("mac"))
+            if mac is None:
+                raise BadRequest("mac must be a Bluetooth address like AA:BB:CC:DD:EE:FF")
+            ok, message = await daemon.connect_bluetooth(mac)
+            result = {"ok": ok}
+            if not ok and message:
+                result["error"] = message
+            return result
         elif action == "refresh":
             daemon.refresh_muse_status()
+            refresh = getattr(daemon.bluetooth, "refresh", None)
+            if callable(refresh):
+                refresh()
             daemon.publish_state()
         else:
             raise BadRequest("unknown action")

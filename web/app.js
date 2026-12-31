@@ -19,6 +19,7 @@
   let connectionTimer = null;
   let bootDone = false;
   let lastTranscriptSig = "";
+  let lastBluetoothSig = "";
   let lastRenderedTab = null;
   let chatFollow = true;
 
@@ -82,7 +83,7 @@
   }
 
   function shortLabel(label) {
-    const text = String(label || "").replace(/\s*\(plughw:[^)]*\)\s*$/, "");
+    const text = String(label || "").replace(/\s*\((?:plughw:[^)]*|Bluetooth)\)\s*$/, "");
     return text.length > 20 ? text.slice(0, 19) + "…" : text;
   }
 
@@ -90,21 +91,25 @@
     if (!output) return "Captions";
     if (output.kind === "sim") return "Simulator";
     if (output.kind === "none") return "Captions";
+    if (output.kind === "bluetooth" && output.connected === false) return "Captions";
     return shortLabel(output.label || output.resolved || "Speaker");
   }
 
   function selectedOutputLabel(output, selected) {
     if (selected === "auto") {
       if (output && output.kind === "none") return "Auto · captions";
+      if (output && output.kind === "bluetooth") return "Auto · Bluetooth";
       return "Auto";
     }
     if (selected === "none") return "Captions only";
+    if (output && output.kind === "bluetooth" && output.connected === false) return "Bluetooth offline";
     return shortLabel(output && output.label ? output.label : selected);
   }
 
   function outputSub(output, selected) {
     if (!output) return "";
     if (output.error) return "Failed: " + output.error;
+    if (output.kind === "bluetooth" && output.connected === false) return "Offline — captions fallback";
     if (output.kind === "none") return "Replies show as captions";
     if (selected === "auto") return "Auto → " + shortLabel(output.label || "Captions");
     return shortLabel(output.label || selected);
@@ -155,7 +160,14 @@
     }
     if (c.phase === "listening") return { state: "Listening", sub: "Just talk. Pause when you finish." };
     if (c.phase === "thinking") return { state: "Thinking", sub: "Muse is working on an answer." };
-    if (c.phase === "speaking") return { state: "Speaking", sub: "Muse's words show as live captions." };
+    if (c.phase === "speaking") {
+      const out = st.audio && st.audio.output;
+      const audible = out && out.kind !== "none" && out.kind !== "sim" && !out.text_only && !out.error;
+      return {
+        state: "Speaking",
+        sub: audible ? "Audio plays on the speaker. Captions stay on screen." : "Muse's words show as live captions.",
+      };
+    }
     return { state: "Ready", sub: "" };
   }
 
@@ -234,6 +246,7 @@
 
     if (st.sim) setChip("chip-out", "Simulator", "accent");
     else if (output.error) setChip("chip-out", "Speaker failed", "warn");
+    else if (output.kind === "bluetooth" && output.connected === false) setChip("chip-out", "BT offline", "warn");
     else if (output.kind === "none" || output.text_only) setChip("chip-out", "Captions", "");
     else setChip("chip-out", outputShort(output), "ok");
 
@@ -295,14 +308,18 @@
       setPill("dash-out-pill", "Captions", "warn");
       setText("dash-out-main", "Speaker unavailable");
       setText("dash-out-sub", output.error);
+    } else if (output.kind === "bluetooth" && output.connected === false) {
+      setPill("dash-out-pill", "Offline", "warn");
+      setText("dash-out-main", "Bluetooth speaker offline.");
+      setText("dash-out-sub", "Captions stay on. Reconnect the speaker in Settings.");
     } else if (output.kind === "none" || output.text_only) {
       setPill("dash-out-pill", "Captions", null);
       setText("dash-out-main", "Live captions on screen.");
-      setText("dash-out-sub", "Captions first. Bluetooth audio later.");
+      setText("dash-out-sub", "Captions are always on. Pick a speaker in Settings for sound.");
     } else {
-      setPill("dash-out-pill", "Speaker", "ok");
+      setPill("dash-out-pill", output.kind === "bluetooth" ? "Bluetooth" : "Speaker", "ok");
       setText("dash-out-main", shortLabel(output.label));
-      setText("dash-out-sub", "Muse's replies play aloud.");
+      setText("dash-out-sub", "Muse's replies play aloud. Captions stay on screen.");
     }
 
     setPill("dash-sys-pill", sys.model || "Car Thing", null);
@@ -342,7 +359,11 @@
     setText("face-phase-text", displayPhase(st));
     setText("face-muse", st.sim ? "Simulated" : (muse.paired ? "Linked" : "Not paired"));
     setText("face-mic", audio.muted ? "Muted" : (mic.active ? "Live" : (mic.error ? "Error" : (st.sim ? "Simulated" : "Ready"))));
-    setText("face-out", st.sim ? "Simulator" : (output.error ? "Captions only" : (output.kind === "none" ? "Captions only" : shortLabel(output.label))));
+    let faceOut;
+    if (st.sim) faceOut = "Simulator";
+    else if (output.error || output.kind === "none" || output.text_only) faceOut = "Captions only";
+    else faceOut = shortLabel(output.label);
+    setText("face-out", faceOut);
     setText("face-net", net.online === null || net.online === undefined ? "Checking" : (net.online ? (net.usb ? "USB tether" : (net.iface || "Online")) : "Offline"));
     renderCaption(st);
 
@@ -427,6 +448,8 @@
       setText("set-out-sub", outputSub(output, settings.output_device));
     }
 
+    renderBluetooth(st);
+
     // Conversation card
     setPill("set-timeout-pill", fmtTimeout(settings.idle_timeout_s), null);
     setText("set-idle-btn", fmtTimeout(settings.idle_timeout_s));
@@ -449,6 +472,106 @@
 
     updateTimer();
     updateClock();
+  }
+
+  function renderBluetooth(st) {
+    const bt = st.bluetooth || {};
+    const devices = bt.devices || [];
+    const simulated = !!(st.sim || bt.simulated);
+    const scanning = !!bt.scanning;
+    const busy = !!bt.busy;
+    const selectedOutput = (st.settings && st.settings.output_device) || "auto";
+    const connectedCount = devices.filter((d) => d.connected).length;
+
+    if (simulated) setPill("set-bt-pill", "Simulator", "accent");
+    else if (scanning) setPill("set-bt-pill", "Scanning…", "accent");
+    else if (busy) setPill("set-bt-pill", bt.action === "connect" ? "Connecting…" : "Pairing…", "accent");
+    else if (bt.problem && !bt.available) setPill("set-bt-pill", "Unavailable", "warn");
+    else if (connectedCount) setPill("set-bt-pill", "Connected", "ok");
+    else if (devices.length) setPill("set-bt-pill", devices.length + (devices.length === 1 ? " found" : " found"), null);
+    else setPill("set-bt-pill", "Not checked", null);
+
+    let desc;
+    if (simulated) desc = "Bluetooth audio is simulated in the demo. Captions stay on screen.";
+    else if (bt.problem) desc = bt.problem;
+    else if (devices.length) desc = "Pick a speaker to pair or connect. Muse plays replies there and keeps captions on screen.";
+    else desc = "Pair a Bluetooth speaker or headphones for sound. Put it in pairing mode, then tap Scan. Captions stay on screen.";
+    setText("set-bt-desc", desc);
+
+    const noteText = simulated
+      ? ""
+      : (bt.error || bt.last_message || (scanning ? "Scanning for nearby speakers. This takes about 8 seconds." : ""));
+    const note = $("set-bt-note");
+    note.hidden = !noteText;
+    setText(note, noteText);
+    note.classList.toggle("tone-error", !!bt.error);
+    note.classList.toggle("tone-ok", !bt.error && !scanning && !busy && !!bt.last_message);
+
+    const scanBtn = $("bt-scan-btn");
+    scanBtn.disabled = simulated || scanning || busy;
+    setText("bt-scan-text", scanning ? "Scanning…" : (busy ? "Bluetooth busy…" : (devices.length ? "Scan again" : "Scan for speakers")));
+
+    const empty = $("set-bt-empty");
+    if (simulated) {
+      empty.hidden = false;
+      setText(empty, "No Bluetooth speaker in the simulator. On device, scan here to pair a speaker.");
+    } else if (!devices.length) {
+      empty.hidden = false;
+      setText(empty, scanning
+        ? "Scanning for nearby speakers…"
+        : "No Bluetooth audio devices yet. Put your speaker in pairing mode, then tap Scan.");
+    } else {
+      empty.hidden = true;
+    }
+
+    const list = $("bt-list");
+    const sig = JSON.stringify({
+      simulated, scanning, busy, selectedOutput,
+      action: bt.action, pending: bt.pending_mac,
+      devices: devices.map((d) => [d.mac, d.name, d.paired, d.connected, d.id]),
+    });
+    if (sig === lastBluetoothSig) return;
+    lastBluetoothSig = sig;
+    list.hidden = !devices.length;
+    const fragment = document.createDocumentFragment();
+    for (const dev of devices) {
+      const pending = busy && bt.pending_mac === dev.mac;
+      const row = document.createElement("div");
+      row.className = "bt-device";
+      row.dataset.mac = dev.mac || "";
+
+      const info = document.createElement("div");
+      info.className = "bt-device-info";
+      const name = document.createElement("span");
+      name.className = "bt-device-name";
+      name.textContent = dev.name || "Bluetooth speaker";
+      const state = document.createElement("span");
+      state.className = "bt-device-state";
+      if (pending) state.textContent = "Connecting…";
+      else if (dev.connected) state.textContent = dev.id === selectedOutput ? "Connected · in use" : "Connected";
+      else if (dev.paired) state.textContent = "Paired · not connected";
+      else state.textContent = "Found · ready to pair";
+      info.appendChild(name);
+      info.appendChild(state);
+
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "bt-use-btn" + (dev.connected && dev.id === selectedOutput ? " is-current" : "");
+      button.dataset.action = "connect-bluetooth";
+      button.dataset.mac = dev.mac || "";
+      if (pending) button.textContent = "Connecting…";
+      else if (dev.connected && dev.id === selectedOutput) button.textContent = "In use";
+      else if (dev.connected) button.textContent = "Use";
+      else if (dev.paired) button.textContent = "Connect";
+      else button.textContent = "Pair & use";
+      button.disabled = simulated || busy || scanning || (dev.connected && dev.id === selectedOutput);
+      button.setAttribute("aria-label", button.textContent + " " + (dev.name || "Bluetooth speaker"));
+
+      row.appendChild(info);
+      row.appendChild(button);
+      fragment.appendChild(row);
+    }
+    list.replaceChildren(fragment);
   }
 
   function fmtUptime(seconds) {
@@ -660,6 +783,13 @@
     } else if (action === "pair") {
       if (!state || state.pairing.open || state.pairing.busy) return;
       await post("/api/action", { action: "start_pairing", force: !!state.muse.paired });
+    } else if (action === "scan-bluetooth") {
+      if (!state || state.sim) return;
+      await post("/api/action", { action: "scan_bluetooth" });
+    } else if (action === "connect-bluetooth") {
+      const mac = button.dataset.mac;
+      if (!state || state.sim || !mac) return;
+      await post("/api/action", { action: "connect_bluetooth", mac: mac });
     }
   }
 

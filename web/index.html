@@ -98,7 +98,7 @@
         <article class="card mini">
           <header><span class="mini-label">Speaker output</span><span class="pill" id="dash-out-pill">Captions</span></header>
           <p class="mini-main" id="dash-out-main">Live captions on screen.</p>
-          <p class="mini-sub" id="dash-out-sub">Captions first. Bluetooth audio later.</p>
+          <p class="mini-sub" id="dash-out-sub">Captions are always on. Pick a speaker in Settings for sound.</p>
         </article>
         <article class="card mini">
           <header><span class="mini-label">System</span><span class="pill" id="dash-sys-pill">Car Thing</span></header>
@@ -237,7 +237,7 @@
               <div><span class="row-title">Speaker</span><span class="row-sub" id="set-out-sub">Auto</span></div>
               <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="output_device" id="set-out-btn">Auto</button>
             </div>
-            <p class="setting-note">Car Thing has no built-in speaker. Muse's replies show as live text captions on the Avatar. USB audio works today in USB host mode; audio over Bluetooth comes later.</p>
+            <p class="setting-note">Car Thing has no built-in speaker. Muse's replies always show as live captions on the Avatar. Use a Bluetooth speaker, a USB DAC in USB host mode, or Captions only. Captions stay as the fallback if audio fails.</p>
           </article>
 
           <article class="card setting-card">
@@ -251,6 +251,18 @@
               <span class="key-hint"><kbd>M</kbd></span>
             </div>
             <p class="setting-note">Call settings apply to the next conversation.</p>
+          </article>
+
+          <article class="card setting-card wide" id="bt-card">
+            <header><h3>Bluetooth speaker</h3><span class="pill" id="set-bt-pill">Not checked</span></header>
+            <p class="setting-desc" id="set-bt-desc">Pair a Bluetooth speaker or headphones for Muse's audio. Captions stay on screen.</p>
+            <div class="setting-actions">
+              <button class="primary-btn" id="bt-scan-btn" type="button" data-action="scan-bluetooth"><span id="bt-scan-text">Scan for speakers</span></button>
+            </div>
+            <p class="setting-note" id="set-bt-note" hidden></p>
+            <div class="bt-list" id="bt-list" hidden></div>
+            <p class="setting-note" id="set-bt-empty">No Bluetooth audio devices yet. Put your speaker in pairing mode, then tap Scan.</p>
+            <p class="setting-note" id="set-bt-help">Car Thing streams audio as a Bluetooth A2DP source. Use a USB-C hub or split power and data to keep power, network, and a USB DAC at the same time.</p>
           </article>
 
           <article class="card setting-card">

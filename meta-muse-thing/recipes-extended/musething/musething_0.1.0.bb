@@ -26,6 +26,9 @@ RDEPENDS:${PN} += " \
     alsa-utils-aplay \
     musegadget \
     bluez5 \
+    bluealsa \
+    python3-dbus \
+    python3-pygobject \
 "
 
 do_compile[noexec] = "1"

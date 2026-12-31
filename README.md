@@ -36,9 +36,15 @@ resolution.*
 - **Car Thing microphones.** Reads the 4-channel PDM array (`arecord` at
   16 kHz), downmixes to mono, applies gain, resamples to 24 kHz, and sends
   40 ms PCM16 frames to the SDK.
-- **Optional USB audio.** Captions are the default output. With a USB DAC,
-  reply PCM plays through `aplay`; without one, the call continues with
-  captions only.
+- **Speaker audio with caption fallback.** Reply PCM can play on a paired
+  Bluetooth A2DP speaker or headphones (through BlueALSA), or on a USB DAC,
+  using `aplay`. Captions always stream on the Avatar. If no speaker is
+  selected, Bluetooth is unavailable or disconnected, or playback fails, the
+  call continues with captions only.
+- **Bluetooth speaker setup.** Settings → Bluetooth speaker scans, pairs, trusts,
+  and connects A2DP speakers over BlueZ/D-Bus. The speaker choice is saved as
+  `bt:AA:BB:CC:DD:EE:FF`; auto prefers a connected Bluetooth speaker, then a USB
+  DAC, then card 0.
 - **Hardware controls.** Grabs the `gpio-keys` and `rotary` evdev devices, so
   buttons and wheel work even while Chromium owns the touchscreen. Touch goes to
   Chromium as usual.
@@ -56,16 +62,21 @@ resolution.*
 - The host tests, web faceplate, and simulator have been exercised. **The Yocto
   image has not been built in this workspace** (no Docker/kas/bitbake here), and
   **nothing has been tested on Car Thing hardware**. Boot, panel rotation, touch,
-  evdev grab, microphones, USB DAC playback, Bluetooth pairing, and OTA are
-  unverified on device.
-- **Car Thing has no speaker.** The device tree disables the analog codec. Text
-  captions work in device mode; voice audio needs a USB DAC today. Audio over
-  Bluetooth is not in this build.
+  evdev grab, microphones, USB DAC playback, Bluetooth pairing, Bluetooth A2DP
+  playback, and OTA are unverified on device. The real BlueZ D-Bus backend was
+  only syntax-checked on this host (no D-Bus, `dbus`, or `gi` modules here); its
+  controller is tested with a fake backend.
+- **Car Thing has no speaker.** The device tree disables the analog codec.
+  Captions work in device mode. For sound, connect a Bluetooth A2DP speaker or
+  use a USB DAC in USB host mode. The image adds BlueALSA for Bluetooth audio,
+  but A2DP playback and BLE Muse pairing sharing the same radio are unverified on
+  hardware.
 - **The single USB-C port is shared between power, gadget network, and host
   mode.** In device role the port runs the BSP CDC-NCM gadget (`uncm*`) for SSH
-  and network, but cannot host a DAC. In host role a USB DAC (and a USB Ethernet
-  adapter) can work, but the gadget network and USB SSH go away. Host mode needs
-  a **powered OTG hub** because the port is also the power input.
+  and network, but cannot host a DAC; a Bluetooth speaker can provide sound at
+  the same time. In host role a USB DAC (and a USB Ethernet adapter) can work,
+  but the gadget network and USB SSH go away. Host mode needs a **powered OTG
+  hub** because the port is also the power input.
 - **No wake word yet.** Start and end calls with the dial, Back, or the UI.
 - **No on-screen keyboard.** The faceplate has no text inputs, so the SDK token
   is written from a shell with `musething-setup`.
@@ -79,13 +90,14 @@ resolution.*
 
 ## Roadmap
 
-- **Now: Avatar text captions.** Muse's words stream as live text under the
-  Avatar on Face and Home. Chat keeps the full transcript. Captions are the
-  default and need no speaker.
-- **Next: audio over Bluetooth.** Call audio does not go to Bluetooth speakers
-  or headphones yet. That step needs an A2DP sink and audio routing in the
-  image, plus checks on the Car Thing radio. The image's BlueZ setup is aimed at
-  LE pairing, so verify pairing first. USB DAC playback stays available.
+- **Now: captions plus speaker audio.** Muse's words always stream as live text
+  under the Avatar on Face and Home, and Chat keeps the full transcript. Reply
+  audio can play on a Bluetooth A2DP speaker or a USB DAC. Captions stay as the
+  fallback.
+- **Next: hardware checks for Bluetooth audio.** Verify the BlueALSA package and
+  A2DP source playback on the Car Thing radio, then verify BLE Muse pairing and
+  classic A2DP work together. After that, wake word is the main missing
+  hands-free feature.
 
 ## Repository layout
 
@@ -160,13 +172,50 @@ arecord -q -t raw -f S32_LE -D hw:0,0 -c 4 -r 16000
 Change gain, VAD threshold, idle timeout, and speaker device in Settings. The
 mic level meter shows the pre-VAD level; mute writes silent frames.
 
-**Speaker output.** There is no internal speaker, so replies show as Avatar
-text captions by default. For sound now, pick a USB DAC in Settings (→ Speaker)
-or leave it on **auto**, which prefers any playback card that is not card 0.
-Output uses `aplay` with 160 ms buffer / 40 ms period. If `aplay` is missing,
-the device fails, or no DAC is found, the output layer falls back to captions
-and shows a warning; the conversation continues on screen. Audio over
-Bluetooth comes later (see Roadmap).
+**Speaker output.** There is no internal speaker, so replies always show as
+Avatar text captions. For sound, pick a Bluetooth speaker, a USB DAC, or leave
+the Speaker row on **auto**. Auto prefers a connected Bluetooth speaker, then a
+playback card that is not card 0 (USB DAC), then card 0, then captions only.
+Paired but disconnected Bluetooth speakers are skipped by auto.
+
+Bluetooth playback uses BlueALSA. The image runs `bluealsa.service` with its
+pinned default profiles, which include A2DP source (`-p a2dp-source`). Car Thing
+is the A2DP source and streams audio to the speaker or headphones. Muse Thing
+talks to BlueZ over the system D-Bus to scan, pair, trust, and connect the
+speaker; pairing uses a temporary `NoInputNoOutput` agent for Just Works
+devices. The saved output id `bt:AA:BB:CC:DD:EE:FF` maps to the ALSA PCM
+`bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp`, played through `aplay` (160 ms
+buffer / 40 ms period).
+
+Captions are always the fallback. A selected Bluetooth speaker that is not
+connected uses `NullOutput`, so captions appear without delay. If a connected
+speaker fails mid-reply, `aplay` stops, the call continues with captions, and
+the UI shows a warning. A missing `aplay` or missing DAC behaves the same way.
+
+To use a Bluetooth speaker:
+
+1. Put the speaker in Bluetooth pairing mode.
+2. Open **Settings → Bluetooth speaker** and tap **Scan for speakers** (about
+   8 seconds).
+3. Tap **Pair & use** for a new speaker, **Connect** for a paired speaker, or
+   **Use** for a connected speaker. Muse Thing saves `bt:MAC` as the output.
+4. Scanning and connecting are blocked during a call and while the Muse pairing
+   window is open.
+
+Headless fallback over SSH using `bluetoothctl`:
+
+```text
+power on
+scan on
+pair AA:BB:CC:DD:EE:FF
+trust AA:BB:CC:DD:EE:FF
+connect AA:BB:CC:DD:EE:FF
+quit
+```
+
+Then tap **Scan for speakers** in Settings (or restart `musethingd`) so the
+daemon lists the speaker. Check `systemctl status bluetooth bluealsa musethingd`
+and `aplay -L | grep bluealsa` on the device.
 
 To use a USB DAC:
 
@@ -177,14 +226,15 @@ To use a USB DAC:
    want auto.
 
 To return to USB gadget networking and SSH over USB:
-`superbird-usb-role persist device`, then reboot.
+`superbird-usb-role persist device`, then reboot. A Bluetooth speaker works in
+device mode, so you can keep USB networking and still have sound.
 
 **Network.** Muse calls need outbound HTTPS and WebSocket access.
 
 - **Device mode (default).** The USB-C port exposes a CDC-NCM network
   (`musething.local` or `musething-<serial>.local`). Enable internet sharing on
   the host for that USB interface so the Car Thing gets a default route. This
-  mode has no speaker, so replies show as Avatar captions.
+  mode cannot host a USB DAC, so replies use captions or a Bluetooth speaker.
 - **Host mode.** The image adds DHCP on USB Ethernet adapters (`en*`, `eth*`,
   `usb*`) via `20-musething-usb-ethernet.network`, plus the BSP USB host
   network modules. Plug a USB Ethernet adapter into the powered hub for Muse
@@ -224,7 +274,7 @@ Troubleshooting:
   found, without secrets.
 - If the daemon reports `not_paired`, pair again from Settings.
 - Pairing uses the BSP's Bluetooth bring-up; check `bluetoothctl` and
-  `systemctl status bluetooth musethingd` over SSH.
+  `systemctl status bluetooth bluealsa musethingd` over SSH.
 - The **Pair with Muse** button needs an SDK token first. Pairing is simulated
   in `--sim`.
 - BLE peripheral pairing on Car Thing hardware is not verified yet. If the Muse
@@ -253,9 +303,10 @@ The BSP's pinned wrynose layers already contain every package the SDK needs, so
 the layer adds no Python recipes: `python3` 3.14.4, `python3-setuptools-native`
 82.0.1 (the SDK needs setuptools 77 or newer), `python3-cryptography` 46.0.5,
 `python3-websockets` 16.0 (the SDK needs 15 or newer), `python3-dbus` 1.4.0,
-`python3-pygobject` 3.56.1, `bluez5` 5.86, `ca-certificates`, and
-`alsa-utils-aplay` (which ships both `aplay` and `arecord`), all from
-openembedded-core at the pinned commits. Host checks on 2026-12-31 built the SDK
+`python3-pygobject` 3.56.1, `bluez5` 5.86, `bluealsa` 4.3.1 (from
+meta-openembedded `meta-multimedia` at the pinned commit), `ca-certificates`,
+and `alsa-utils-aplay` (which ships both `aplay` and `arecord`), all from the
+pinned layers. Host checks on 2026-12-31 built the SDK
 wheel with Python 3.14.11 and setuptools 82.0.1, ran 609 upstream SDK tests on
 Python 3.14.11, and passed our SDK contract tests. Details and remaining
 first-build risks: [docs/carthing-ecosystem.md](docs/carthing-ecosystem.md).
@@ -291,7 +342,10 @@ images; change it if you expose the device).
   (`externalsrc`), installs Python files to `/usr/lib/musething/musething`, the
   faceplate to `/usr/share/musething/web`, helpers to `/usr/bin`, the
   `musethingd.service` unit, the Chromium kiosk drop-in, and the USB Ethernet
-  network file.
+  network file. Runtime dependencies include `bluealsa`, `python3-dbus`, and
+  `python3-pygobject` for Bluetooth speaker control. The service starts after
+  and wants `bluealsa.service`; `packagegroup-musething-core` includes
+  `bluealsa`.
 - `recipes-kernel/linux/linux-superbird_%.bbappend`: adds
   `CONFIG_USB_DWC2_DUAL_ROLE=y` and `CONFIG_SND_USB_AUDIO=y` so host mode and
   USB DACs work.
@@ -321,15 +375,21 @@ host, tunnel port 8787 over SSH.
 | --- | --- |
 | `GET /` | Faceplate (`index.html`, `app.js`, `style.css`, `favicon.svg`) |
 | `GET /api/health` | `{ok, service, version, mode, active}` |
-| `GET /api/state` | Full snapshot: Muse, pairing, audio, network, system, settings, transcript |
+| `GET /api/state` | Full snapshot: Muse, pairing, Bluetooth, audio, network, system, settings, transcript |
 | `GET /api/events` | SSE stream: initial `state`, then `state`, `meter`, `toast`, `input` events |
-| `POST /api/action` | `toggle_call`, `start_call`, `end_call`, `toggle_mute`, `set_mute`, `set_tab`, `set_setting`, `start_pairing`, `refresh` |
+| `POST /api/action` | `toggle_call`, `start_call`, `end_call`, `toggle_mute`, `set_mute`, `set_tab`, `set_setting`, `start_pairing`, `scan_bluetooth`, `connect_bluetooth` (`mac`), `refresh` |
 | `POST /api/input` | Simulator only (403 in device mode): `key` (preset/select/back/mute) or `wheel` |
 
 Settings keys and choices: `mic_gain_db` (0, 6, 12, 18), `mic_threshold`
 (0, 300, 800), `idle_timeout_s` (30, 60, 90, 180, 300), `output_device`
-(`auto`, `none`, or a detected `plughw:CARD,DEV`). Unknown keys and values are
-rejected.
+(`auto`, `none`, a detected `plughw:CARD,DEV`, or `bt:AA:BB:CC:DD:EE:FF`).
+Bluetooth ids are normalized to uppercase. Unknown keys and malformed values
+are rejected. Useful state fields: `bluetooth` (`available`, `problem`,
+`scanning`, `busy`, `action`, `pending_mac`, `devices`, `error`,
+`last_message`), and `audio.output` (`selected`, `resolved`, `kind`, `label`,
+`error`, `text_only`, `connected`, `devices`). A Bluetooth output that is
+selected but disconnected reports `kind: "bluetooth"`, `connected: false`, and
+`text_only: true`.
 
 Call states: `idle` → `starting` → `listening` ↔ `thinking` ↔ `speaking`.
 End reasons appear in Chat (`user`, `idle_timeout`, `overall_timeout`,
@@ -350,16 +410,23 @@ The default host suite uses only the Python standard library. It covers:
 - resampling length/frequency/chunk invariance, 4-channel downmix, gain and
   clipping, mic level, and silence;
 - output contracts (`NullOutput`, `ResilientOutput` degradation, failed `aplay`,
-  simulated mic frames/mute/stop, ALSA device parsing and auto-selection);
-- settings validation and atomic persistence, evdev event decoding, default
-  route and memory parsing;
+  simulated mic frames/mute/stop, ALSA and Bluetooth output resolution and auto
+  priority, BlueALSA PCM construction, captions-only fallback);
+- Bluetooth helpers and controller against a fake BlueZ backend: MAC/id
+  normalization, A2DP device filtering and sorting, refresh, scan, pair/trust/
+  connect order, already-connected speakers, timeouts, busy guards, unavailable
+  errors, and simulator behavior;
+- settings validation and atomic persistence (including canonical `bt:MAC`
+  output ids), evdev event decoding, default route and memory parsing;
 - call lifecycle, streaming transcript, interrupted bubbles, idle/idempotent
   end, mute persistence, settings updates, presets/back/wheel, output failure
-  warnings, backend errors, unpaired preflight;
+  warnings, backend errors, unpaired preflight, Bluetooth routing/fallback,
+  connect-save callback, and call/pairing guards on Bluetooth setup;
 - avatar caption state: state prompts, mute notice, live streaming, interrupted
   reply, error caption, persistence after a call, and reset for a new call;
-- HTTP static serving, actions and validation, simulator input, SSE state/meter/
-  wheel events, and device-mode rejection of input injection;
+- HTTP static serving, actions and validation (including Bluetooth scan/connect
+  and `bt:MAC` settings), simulator input, SSE state/meter/wheel events, and
+  device-mode rejection of input injection;
 - SDK token validation/storage helper, SDK event normalization, hooks, sim
   status, and pairing controller.
 
@@ -371,8 +438,10 @@ preflight, fetch error mapping, transport rejection mapping, and pairing token
 checks. On 2026-12-31 the pinned SDK and 609 of its own tests passed on Python
 3.14.11 with cryptography 46.0.5 and websockets 16.0.
 
-These tests do not cover Muse cloud calls, BlueZ pairing, ALSA hardware, evdev
-devices, Chromium, or a booted image.
+These tests do not cover Muse cloud calls, the real BlueZ D-Bus backend,
+BlueALSA playback, ALSA hardware, evdev devices, Chromium, or a booted image.
+The host has no `dbus`, `gi`, or BlueZ service, so `BlueZBackend` was only
+syntax-checked and the controller tests use a fake backend.
 
 ## Design notes and next steps
 
@@ -381,18 +450,23 @@ devices, Chromium, or a booted image.
   `VoiceCall(half_duplex=True, idle_timeout=90, overall_timeout=3600)`. It never
   enables verbose `websockets` logging because those logs can include
   authorization headers.
-- **Fallback behavior:** audio output failures degrade to text-only; missing
+- **Fallback behavior:** audio output failures degrade to text-only; a
+  disconnected Bluetooth selection also runs text-only immediately. Captions
+  are always produced by the daemon, so they stay on in every case. Missing
   microphones or backend errors end the call with a clear message in Chat.
-  Pairing preflight blocks calls when no valid pairing exists.
+  Pairing preflight blocks calls when no valid pairing exists, and Bluetooth
+  scan/connect is blocked during calls and open Muse pairing windows.
 - **No wake word:** the SDK's native wake-word library is not built in this
   image. That is the main missing feature for a hands-free Muse gadget.
 - **Pairing window:** the UI closes its window after 300 s; rerun from Settings
   if it expires.
 - **First-build risks:** the Yocto metadata has not been compiled with bitbake.
   Package names, Python versions, and the SDK build backend were checked
-  against the pinned layers on the host. The main open risks are image size
-  against the 516 MiB rootfs, the Rust build of `python3-cryptography`, kernel
-  config merge warnings, and the unverified BLE pairing path. See
+  against the pinned layers on the host, including the `bluealsa` 4.3.1 recipe
+  in meta-multimedia. The main open risks are image size against the 516 MiB
+  rootfs, the Rust build of `python3-cryptography`, BlueALSA packaging and
+  service startup, kernel config merge warnings, and the unverified BLE pairing
+  and A2DP paths. See
   [docs/carthing-ecosystem.md](docs/carthing-ecosystem.md).
 
 ## License
