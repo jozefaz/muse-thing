@@ -1,0 +1,28 @@
+header:
+  version: 18
+  includes:
+    - repo: yocto-superbird
+      file: kas/superbird.yml
+
+distro: musething
+
+target:
+  - musething-prod-image
+  - musething-dev-image
+  - musething-update-prod
+  - musething-update-prod-delta
+  - musething-update-dev
+  - musething-update-dev-delta
+
+repos:
+  yocto-superbird:
+    url: https://github.com/JoeyEamigh/yocto-superbird.git
+    branch: main
+    # Pinned BSP commit. Bump together with the layer compatibility check.
+    commit: 6c72b0afe0c461f5e14b6256d949737f32d74055
+    path: sources/yocto-superbird
+
+  yocto-musething:
+    path: .
+    layers:
+      meta-muse-thing:

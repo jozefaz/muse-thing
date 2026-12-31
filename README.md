@@ -1,0 +1,402 @@
+# Muse Thing
+
+Custom firmware and faceplate for the **Spotify Car Thing** (Amlogic S905D2,
+codename Superbird). It replaces the Spotify firmware with a standalone Muse
+voice gadget built on the official
+[Muse Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk).
+
+Muse Thing is a Python daemon, a local 800×480 kiosk faceplate, and a Yocto
+layer on top of [yocto-superbird](https://github.com/JoeyEamigh/yocto-superbird).
+[docs/carthing-ecosystem.md](docs/carthing-ecosystem.md) lists the existing
+Car Thing SDKs and code I surveyed, the hardware fit with the Muse SDK, and the
+exact build dependency chain. No public project found so far runs the Muse
+Gadget SDK on a Car Thing.
+
+![Home screen](docs/screenshots/home.png)
+
+| Faceplate | Chat | Settings |
+| --- | --- | --- |
+| ![Faceplate](docs/screenshots/face.png) | ![Chat](docs/screenshots/chat.png) | ![Settings](docs/screenshots/settings.png) |
+
+*Screenshots come from the desktop simulator at the Car Thing's 800×480 logical
+resolution.*
+
+## What it does
+
+- **New faceplate and dashboard.** Home, Chat, Face, and Settings screens with a
+  phase-colored animated orb (idle, listening, thinking, speaking, muted), live
+  clock, network/mic/speaker chips, mic level meter, pairing status, and system
+  facts.
+- **Avatar text captions first.** Muse's reply streams as a live caption under
+  the Avatar on Face and Home, with Live and Interrupted tags. Chat keeps the
+  full transcript. Captions need no speaker, so they work in device mode.
+- **Muse voice calls.** Real backend follows the SDK's voice-only flow: read the
+  saved pairing, look up the one leased Muse VM, open a `LinkSession`, run
+  `VoiceCall` in half-duplex mode with live microphone frames.
+- **Car Thing microphones.** Reads the 4-channel PDM array (`arecord` at
+  16 kHz), downmixes to mono, applies gain, resamples to 24 kHz, and sends
+  40 ms PCM16 frames to the SDK.
+- **Optional USB audio.** Captions are the default output. With a USB DAC,
+  reply PCM plays through `aplay`; without one, the call continues with
+  captions only.
+- **Hardware controls.** Grabs the `gpio-keys` and `rotary` evdev devices, so
+  buttons and wheel work even while Chromium owns the touchscreen. Touch goes to
+  Chromium as usual.
+- **Mute.** The mute key (or the UI) zeros the microphone stream immediately and
+  shows a muted orb and notice.
+- **Pairing in Settings.** Opens the SDK's BLE pairing window and reports its
+  state in the UI. The SDK token is stored separately with a small setup helper.
+- **Simulator.** `--sim` runs the whole stack on a laptop with a fake Muse
+  backend, synthetic microphone, and keyboard controls.
+
+## Status and limits
+
+**Read this before flashing.**
+
+- The host tests, web faceplate, and simulator have been exercised. **The Yocto
+  image has not been built in this workspace** (no Docker/kas/bitbake here), and
+  **nothing has been tested on Car Thing hardware**. Boot, panel rotation, touch,
+  evdev grab, microphones, USB DAC playback, Bluetooth pairing, and OTA are
+  unverified on device.
+- **Car Thing has no speaker.** The device tree disables the analog codec. Text
+  captions work in device mode; voice audio needs a USB DAC today. Audio over
+  Bluetooth is not in this build.
+- **The single USB-C port is shared between power, gadget network, and host
+  mode.** In device role the port runs the BSP CDC-NCM gadget (`uncm*`) for SSH
+  and network, but cannot host a DAC. In host role a USB DAC (and a USB Ethernet
+  adapter) can work, but the gadget network and USB SSH go away. Host mode needs
+  a **powered OTG hub** because the port is also the power input.
+- **No wake word yet.** Start and end calls with the dial, Back, or the UI.
+- **No on-screen keyboard.** The faceplate has no text inputs, so the SDK token
+  is written from a shell with `musething-setup`.
+- The real Muse backend is checked against the pinned SDK by host contract
+  tests (including Python 3.14), but it was not run against Muse cloud from
+  this workspace (no token or pairing) or on Car Thing hardware. BLE pairing on
+  the device is the largest unknown; a paired state from another Linux host can
+  be transplanted (see `docs/carthing-ecosystem.md`).
+- Do not run Spotify's stock firmware and this image expecting stock features.
+  Flashing replaces the stock rootfs. Keep a way to reflash.
+
+## Roadmap
+
+- **Now: Avatar text captions.** Muse's words stream as live text under the
+  Avatar on Face and Home. Chat keeps the full transcript. Captions are the
+  default and need no speaker.
+- **Next: audio over Bluetooth.** Call audio does not go to Bluetooth speakers
+  or headphones yet. That step needs an A2DP sink and audio routing in the
+  image, plus checks on the Car Thing radio. The image's BlueZ setup is aimed at
+  LE pairing, so verify pairing first. USB DAC playback stays available.
+
+## Repository layout
+
+```text
+musething/                 Python daemon, audio, input, voice backends, HTTP/SSE server
+web/                       Faceplate: index.html, style.css, app.js, favicon.svg
+tests/                     Host tests; test_sdk_contract.py needs the Muse SDK
+meta-muse-thing/           Yocto layer: distro, musegadget + musething recipes,
+                           kernel USB-audio fragment, images, packagegroups, OTA
+kas/musething.yml          kas manifest pinned to yocto-superbird
+scripts/sdk-check.sh       Builds the pinned SDK in a venv; runs contract tests
+Justfile                   sim, test, sdk-check, check, build, shell, flash helpers
+docs/screenshots/          Simulator screenshots at 800×480
+docs/carthing-ecosystem.md Existing Car Thing code, hardware fit, SDK build chain
+```
+
+## Try it on a computer (simulator)
+
+Requires Python 3.10+ and Node only for the JS syntax check. No pip packages.
+
+```bash
+python3 -m musething --sim --host 0.0.0.0 --port 3000
+```
+
+Open `http://127.0.0.1:3000/`. By default the simulator stores state in
+`.run/state/settings.json`. It shows **Simulator** chips on screen.
+
+Simulator keyboard controls (mouse/touch work too):
+
+| Key | Action |
+| --- | --- |
+| `1` `2` `3` `4` | Preset buttons: Home, Chat, Face, Settings |
+| Arrow keys | Scroll the active screen (acts as the wheel) |
+| Space or Enter | Start or end a conversation (dial click) |
+| `M` | Mute or unmute the microphone |
+| Backspace or Esc | End a call, or return to Home |
+
+The fake backend cycles through demo answers: it listens for about 1.5 s, thinks
+for 0.8 s, streams the reply as text, and then waits for the next turn.
+
+## Hardware controls
+
+| Car Thing control | Linux input | muse-thing behavior |
+| --- | --- | --- |
+| Preset 1–4 | `KEY_1`–`KEY_4` | Open Home, Chat, Face, Settings |
+| Scroll wheel | `REL_HWHEEL` | Scroll the active screen |
+| Dial click | `KEY_ENTER` | Start or end a conversation |
+| Back | `KEY_ESC` | End an active call; otherwise return Home |
+| Mute | `KEY_M` | Mute/unmute microphones; muted frames are zeroed |
+| Touch | Chromium | Tap buttons and scroll lists |
+
+The daemon opens the evdev devices named `gpio-keys` (or compatible) and
+`rotary`, and grabs them exclusively (`EVIOCGRAB`). If a device is missing, the
+daemon keeps running and reports what it found in Settings → Hardware & system.
+
+The panel is a 480×800 portrait display rotated to 800×480 by Weston. The UI
+canvas is fixed at 800×480 and scaled to fill the viewport.
+
+## Audio and network on the real device
+
+**Microphones.** The BSP ships the PDM capture routing in
+`/etc/asound.state`. Muse Thing runs:
+
+```text
+arecord -q -t raw -f S32_LE -D hw:0,0 -c 4 -r 16000
+  -> average 4 channels -> float mono
+  -> microphone gain (0/6/12/18 dB)
+  -> linear 16 kHz -> 24 kHz resampler
+  -> 40 ms / 1920-byte PCM16 frames -> Muse SDK
+```
+
+Change gain, VAD threshold, idle timeout, and speaker device in Settings. The
+mic level meter shows the pre-VAD level; mute writes silent frames.
+
+**Speaker output.** There is no internal speaker, so replies show as Avatar
+text captions by default. For sound now, pick a USB DAC in Settings (→ Speaker)
+or leave it on **auto**, which prefers any playback card that is not card 0.
+Output uses `aplay` with 160 ms buffer / 40 ms period. If `aplay` is missing,
+the device fails, or no DAC is found, the output layer falls back to captions
+and shows a warning; the conversation continues on screen. Audio over
+Bluetooth comes later (see Roadmap).
+
+To use a USB DAC:
+
+1. Connect a **powered OTG hub** with the USB DAC (and a USB Ethernet adapter if
+   you need internet).
+2. Over SSH or UART: `superbird-usb-role persist host`, then reboot.
+3. Muse Thing detects the playback device. Select it in Settings if you do not
+   want auto.
+
+To return to USB gadget networking and SSH over USB:
+`superbird-usb-role persist device`, then reboot.
+
+**Network.** Muse calls need outbound HTTPS and WebSocket access.
+
+- **Device mode (default).** The USB-C port exposes a CDC-NCM network
+  (`musething.local` or `musething-<serial>.local`). Enable internet sharing on
+  the host for that USB interface so the Car Thing gets a default route. This
+  mode has no speaker, so replies show as Avatar captions.
+- **Host mode.** The image adds DHCP on USB Ethernet adapters (`en*`, `eth*`,
+  `usb*`) via `20-musething-usb-ethernet.network`, plus the BSP USB host
+  network modules. Plug a USB Ethernet adapter into the powered hub for Muse
+  cloud access while a USB DAC handles sound. SSH over the USB gadget network is
+  unavailable; use UART or the USB Ethernet network.
+
+## Muse setup (SDK token and pairing)
+
+Every Muse gadget needs an SDK token from
+[gadgets.muse.ai](https://gadgets.muse.ai/settings/sdk-tokens) and pairing with
+the Muse app on a phone.
+
+1. On the device (SSH over USB in device mode, or UART), store the token:
+
+   ```sh
+   musething-setup --sdk-token mgst_...
+   # or read it from a file
+   musething-setup --sdk-token-file /tmp/token
+   musething-setup --show
+   ```
+
+   The helper validates the token, writes it atomically to
+   `/var/lib/musegadget/sdk_token` with mode 0600, and never prints it. The same
+   directory holds the SDK pairing store. Override the directory with
+   `MUSEGADGET_STATE_DIR` for testing. The token is never stored in this repo or
+   in the UI.
+
+2. Restart the daemon (`systemctl restart musethingd`) if it is already running,
+   then open **Settings → Muse pairing → Pair with Muse**. Muse Thing opens a
+   five-minute BLE window using BlueZ/D-Bus.
+3. In the Muse app, add the gadget shown on screen and finish pairing.
+4. **Home** shows **Paired** and the device id. Press the dial to start a call.
+
+Troubleshooting:
+
+- `musething-setup --show` prints token presence and whether a saved pairing is
+  found, without secrets.
+- If the daemon reports `not_paired`, pair again from Settings.
+- Pairing uses the BSP's Bluetooth bring-up; check `bluetoothctl` and
+  `systemctl status bluetooth musethingd` over SSH.
+- The **Pair with Muse** button needs an SDK token first. Pairing is simulated
+  in `--sim`.
+- BLE peripheral pairing on Car Thing hardware is not verified yet. If the Muse
+  app cannot find the device, pair once on another Linux host with Bluetooth LE
+  and copy the SDK state; see
+  [Pairing fallback](docs/carthing-ecosystem.md#pairing-fallback).
+
+## Build and flash the firmware
+
+The layer follows the `yocto-superbird` kiosk example. Prerequisites on the
+build host: Docker or Podman, `kas` (with `kas-container`), `just` (optional),
+and `flashthing-cli` for flashing.
+
+```bash
+just build                # kas-container build kas/musething.yml
+# or directly:
+kas-container build kas/musething.yml
+```
+
+`kas/musething.yml` pins `yocto-superbird` to
+`6c72b0afe0c461f5e14b6256d949737f32d74055` and layers `meta-muse-thing` from
+this repo. The `musegadget` recipe pins the SDK to
+`bbded79c94d50ed3dfe5b0e4bce882c88d849507` (Apache-2.0).
+
+The BSP's pinned wrynose layers already contain every package the SDK needs, so
+the layer adds no Python recipes: `python3` 3.14.4, `python3-setuptools-native`
+82.0.1 (the SDK needs setuptools 77 or newer), `python3-cryptography` 46.0.5,
+`python3-websockets` 16.0 (the SDK needs 15 or newer), `python3-dbus` 1.4.0,
+`python3-pygobject` 3.56.1, `bluez5` 5.86, `ca-certificates`, and
+`alsa-utils-aplay` (which ships both `aplay` and `arecord`), all from
+openembedded-core at the pinned commits. Host checks on 2026-12-31 built the SDK
+wheel with Python 3.14.11 and setuptools 82.0.1, ran 609 upstream SDK tests on
+Python 3.14.11, and passed our SDK contract tests. Details and remaining
+first-build risks: [docs/carthing-ecosystem.md](docs/carthing-ecosystem.md).
+
+Images and OTA payloads land in `build/tmp/deploy/images/superbird/`:
+
+| Artifact | Contents |
+| --- | --- |
+| `musething-prod-image-superbird-flashthing.zip` | First flash; ext4 read-only rootfs, Weston kiosk, Chromium faceplate |
+| `musething-dev-image-superbird-flashthing.zip` | First flash; squashfs-lz4, Weston desktop + VNC, dev tools |
+| `musething-update-{prod,dev}-superbird.swu` | Full image OTA payloads |
+| `musething-update-{prod,dev}-delta-superbird.swu` | Delta (zchunk) OTA payloads |
+
+Flash a first-install zip:
+
+```bash
+superbird-reboot-to-maskrom     # or hold buttons 1+4 while plugging in USB
+flashthing-cli build/tmp/deploy/images/superbird/musething-prod-image-superbird-flashthing.zip
+```
+
+After flashing, the device boots as `musething.local` over USB-CDC-NCM. Connect
+with `ssh root@musething.local` (the BSP sets an empty root password on these
+images; change it if you expose the device).
+
+### What the layer adds
+
+- `meta-muse-thing/conf/distro/musething.conf`: `musething` distro, hostname,
+  mDNS and USB gadget names, kiosk URL `http://127.0.0.1:8787/`.
+- `recipes-extended/musegadget/musegadget_0.1.0.bb`: official Python SDK built
+  with `python_setuptools_build_meta`, with BlueZ, D-Bus, cryptography, and
+  websockets runtime dependencies.
+- `recipes-extended/musething/musething_0.1.0.bb`: builds from this working tree
+  (`externalsrc`), installs Python files to `/usr/lib/musething/musething`, the
+  faceplate to `/usr/share/musething/web`, helpers to `/usr/bin`, the
+  `musethingd.service` unit, the Chromium kiosk drop-in, and the USB Ethernet
+  network file.
+- `recipes-kernel/linux/linux-superbird_%.bbappend`: adds
+  `CONFIG_USB_DWC2_DUAL_ROLE=y` and `CONFIG_SND_USB_AUDIO=y` so host mode and
+  USB DACs work.
+- `recipes-core/`: prod and dev images, core and dev packagegroups, and four OTA
+  wrappers around the BSP's `superbird-bsp-update.inc`.
+- `recipes-graphics/chromium-kiosk` uses the BSP recipe unchanged; the drop-in
+  makes Chromium wait for `/api/health` before opening the faceplate.
+
+The daemon runs as root because it needs evdev grabs, ALSA, `aplay`/`arecord`,
+and BlueZ pairing. Settings live in `/var/lib/musething/settings.json` (0600).
+
+## Daemon and API
+
+```text
+python3 -m musething --sim --port 3000 --host 0.0.0.0
+python3 -m musething serve                 # device defaults: 127.0.0.1:8787, /var/lib/musething
+```
+
+Flags: `--sim`, `--host`, `--port`, `--state-dir`, `--no-probes`,
+`--log-level`. Environment: `MUSETHING_HOST`, `MUSETHING_PORT`,
+`MUSETHING_STATE_DIR`, `MUSETHING_LOG_LEVEL`, `MUSEGADGET_STATE_DIR`.
+
+The web faceplate and API bind to loopback on the device. To inspect from a
+host, tunnel port 8787 over SSH.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /` | Faceplate (`index.html`, `app.js`, `style.css`, `favicon.svg`) |
+| `GET /api/health` | `{ok, service, version, mode, active}` |
+| `GET /api/state` | Full snapshot: Muse, pairing, audio, network, system, settings, transcript |
+| `GET /api/events` | SSE stream: initial `state`, then `state`, `meter`, `toast`, `input` events |
+| `POST /api/action` | `toggle_call`, `start_call`, `end_call`, `toggle_mute`, `set_mute`, `set_tab`, `set_setting`, `start_pairing`, `refresh` |
+| `POST /api/input` | Simulator only (403 in device mode): `key` (preset/select/back/mute) or `wheel` |
+
+Settings keys and choices: `mic_gain_db` (0, 6, 12, 18), `mic_threshold`
+(0, 300, 800), `idle_timeout_s` (30, 60, 90, 180, 300), `output_device`
+(`auto`, `none`, or a detected `plughw:CARD,DEV`). Unknown keys and values are
+rejected.
+
+Call states: `idle` → `starting` → `listening` ↔ `thinking` ↔ `speaking`.
+End reasons appear in Chat (`user`, `idle_timeout`, `overall_timeout`,
+`remote_end`, `shutdown`, `error`). Partial Muse bubbles are marked interrupted
+when playback is flushed.
+
+## Tests and checks
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m compileall -q musething tests
+node --check web/app.js
+just sdk-check     # optional: build the pinned SDK in a venv, run contract tests
+```
+
+The default host suite uses only the Python standard library. It covers:
+
+- resampling length/frequency/chunk invariance, 4-channel downmix, gain and
+  clipping, mic level, and silence;
+- output contracts (`NullOutput`, `ResilientOutput` degradation, failed `aplay`,
+  simulated mic frames/mute/stop, ALSA device parsing and auto-selection);
+- settings validation and atomic persistence, evdev event decoding, default
+  route and memory parsing;
+- call lifecycle, streaming transcript, interrupted bubbles, idle/idempotent
+  end, mute persistence, settings updates, presets/back/wheel, output failure
+  warnings, backend errors, unpaired preflight;
+- avatar caption state: state prompts, mute notice, live streaming, interrupted
+  reply, error caption, persistence after a call, and reset for a new call;
+- HTTP static serving, actions and validation, simulator input, SSE state/meter/
+  wheel events, and device-mode rejection of input injection;
+- SDK token validation/storage helper, SDK event normalization, hooks, sim
+  status, and pairing controller.
+
+`tests/test_sdk_contract.py` adds contract tests that run only when
+`musegadget` is importable; without the SDK they are skipped. With the SDK they
+check the real event classes, the `DeviceDescription` / `LinkSession` /
+`VoiceCall` arguments, the output queue protocol, status reading, pairing
+preflight, fetch error mapping, transport rejection mapping, and pairing token
+checks. On 2026-12-31 the pinned SDK and 609 of its own tests passed on Python
+3.14.11 with cryptography 46.0.5 and websockets 16.0.
+
+These tests do not cover Muse cloud calls, BlueZ pairing, ALSA hardware, evdev
+devices, Chromium, or a booted image.
+
+## Design notes and next steps
+
+- **Voice session:** `RealMuseBackend` mirrors the SDK voice-call flow and the
+  user's phone bridge: exactly one leased VM, voice-only `LinkSession`, and
+  `VoiceCall(half_duplex=True, idle_timeout=90, overall_timeout=3600)`. It never
+  enables verbose `websockets` logging because those logs can include
+  authorization headers.
+- **Fallback behavior:** audio output failures degrade to text-only; missing
+  microphones or backend errors end the call with a clear message in Chat.
+  Pairing preflight blocks calls when no valid pairing exists.
+- **No wake word:** the SDK's native wake-word library is not built in this
+  image. That is the main missing feature for a hands-free Muse gadget.
+- **Pairing window:** the UI closes its window after 300 s; rerun from Settings
+  if it expires.
+- **First-build risks:** the Yocto metadata has not been compiled with bitbake.
+  Package names, Python versions, and the SDK build backend were checked
+  against the pinned layers on the host. The main open risks are image size
+  against the 516 MiB rootfs, the Rust build of `python3-cryptography`, kernel
+  config merge warnings, and the unverified BLE pairing path. See
+  [docs/carthing-ecosystem.md](docs/carthing-ecosystem.md).
+
+## License
+
+MIT for this repository (see `LICENSE`). The Muse Gadget SDK is Apache-2.0 and
+is fetched by the Yocto build, not vendored here. `yocto-superbird` and its
+upstream layers keep their own licenses.

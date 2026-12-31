@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run the Muse Thing daemon from the rootfs copy of the package.
+export PYTHONPATH=/usr/lib/musething${PYTHONPATH:+:$PYTHONPATH}
+exec /usr/bin/python3 -m musething serve "$@"
