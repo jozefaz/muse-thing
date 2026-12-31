@@ -159,7 +159,13 @@ class SdkContractTests(unittest.IsolatedAsyncioTestCase):
         call = VoiceCall(session, device_id="gadget-000001")
 
         aplay = AplayOutput("hw:9,0")
-        outputs = (NullOutput(), ResilientOutput(NullOutput()), ResilientOutput(aplay))
+        bluealsa = AplayOutput("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
+        outputs = (
+            NullOutput(),
+            ResilientOutput(NullOutput()),
+            ResilientOutput(aplay),
+            ResilientOutput(bluealsa),
+        )
         for output in outputs:
             call._output = output
             self.assertGreaterEqual(output.queue_bytes, 2 * FRAME_BYTES)
@@ -168,6 +174,17 @@ class SdkContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(output.flush(), int)
         self.assertEqual(output_latency(NullOutput()), 0.0)
         self.assertEqual(output_latency(ResilientOutput(aplay)), 0.45)
+        self.assertEqual(output_latency(ResilientOutput(bluealsa)), 0.45)
+
+    def test_real_backend_accepts_bluetooth_output_provider(self):
+        devices = [{
+            "id": "bt:AA:BB:CC:DD:EE:FF", "kind": "bluetooth",
+            "mac": "AA:BB:CC:DD:EE:FF", "label": "Speaker (Bluetooth)",
+            "paired": True, "connected": True,
+        }]
+        backend = RealMuseBackend(output_devices=lambda: devices)
+        self.assertEqual(backend._output_devices(), devices)
+        self.assertEqual(RealMuseBackend().name, "muse")
 
     def test_status_reads_real_sdk_state(self):
         from musegadget import __version__

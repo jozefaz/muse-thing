@@ -10,6 +10,13 @@ from pathlib import Path
 
 from . import __version__
 from .audio import AlsaMic, MicError, SimMic, list_playback_devices, resolve_output
+from .bluetooth_audio import (
+    BluetoothAudioController,
+    bluetooth_output_id,
+    is_bluetooth_output,
+    mac_from_output_id,
+    normalize_mac,
+)
 from .input import EvdevInput
 from .settings import CHOICES, TABS, SettingsError, SettingsStore
 from .system_info import NetworkMonitor, read_system
@@ -103,6 +110,7 @@ class MuseThingDaemon:
         enable_probes: bool = True,
         backend=None,
         mic=None,
+        bluetooth=None,
     ) -> None:
         self.sim = bool(sim)
         self.state_dir = Path(state_dir)
@@ -113,10 +121,16 @@ class MuseThingDaemon:
         self.store = SettingsStore(self.state_dir / "settings.json")
         self.settings = self.store.settings
 
+        self._devices: list[dict] = []
+        self.bluetooth = bluetooth if bluetooth is not None else BluetoothAudioController(
+            self.loop,
+            self._bluetooth_changed,
+            sim=self.sim,
+            on_connected=self._bluetooth_connected,
+        )
         if self.sim:
             self.mic = mic if mic is not None else SimMic()
             self.backend = backend if backend is not None else SimMuseBackend()
-            self._devices: list[dict] = []
         else:
             self.mic = mic if mic is not None else AlsaMic(
                 device=self.settings.mic_device,
@@ -124,7 +138,9 @@ class MuseThingDaemon:
                 rate=self.settings.mic_rate,
                 gain_db=self.settings.mic_gain_db,
             )
-            self.backend = backend if backend is not None else RealMuseBackend()
+            self.backend = backend if backend is not None else RealMuseBackend(
+                output_devices=self._output_devices
+            )
             self._devices = list_playback_devices()
         self.mic.muted = bool(self.settings.mic_muted)
         self.mic.bind_loop(self.loop)
@@ -181,6 +197,9 @@ class MuseThingDaemon:
         if self.net is not None:
             self.net.start()
         if not self.sim:
+            refresh = getattr(self.bluetooth, "refresh", None)
+            if callable(refresh):
+                refresh()
             self._input = EvdevInput(self._on_input_event, self.loop)
             self._input.start()
         self._ticker_task = asyncio.create_task(self._ticker(), name="musething-ticker")
@@ -233,6 +252,39 @@ class MuseThingDaemon:
             "message": str(message)[:240],
             "level": level if level in ("info", "warn", "error") else "info",
         })
+
+    def _output_devices(self) -> list[dict]:
+        """Playback choices: ALSA cards first, then paired/connected Bluetooth."""
+        devices = [dict(device) for device in self._devices]
+        if not self.sim:
+            seen = {device.get("id") for device in devices}
+            for device in self.bluetooth.snapshot().get("devices", []):
+                ident = device.get("id")
+                if ident in seen or not (device.get("paired") or device.get("connected")):
+                    continue
+                seen.add(ident)
+                devices.append({
+                    "id": ident,
+                    "label": device.get("label") or f"{device.get('name') or ident} (Bluetooth)",
+                    "kind": "bluetooth",
+                    "mac": device.get("mac"),
+                    "paired": bool(device.get("paired")),
+                    "connected": bool(device.get("connected")),
+                })
+        return devices
+
+    def _bluetooth_changed(self) -> None:
+        self.publish_state()
+
+    def _bluetooth_connected(self, mac: str, name: str) -> None:
+        try:
+            self.store.update("output_device", bluetooth_output_id(mac))
+        except Exception as exc:
+            log.warning("could not save Bluetooth output setting: %s", exc)
+            self.toast("Speaker connected, but the output setting could not be saved.", "warn")
+            return
+        self.toast(f"Connected to {name}. Replies play on the speaker and stay as captions.")
+        self.publish_state()
 
     def publish_state(self) -> None:
         self.hub.publish({"type": "state", "state": self.snapshot()})
@@ -417,6 +469,12 @@ class MuseThingDaemon:
             return
         if self.pairing.is_open() or self.pairing.is_busy():
             self._fail_preflight("Pairing is open. Finish pairing first.", "pairing_busy")
+            return
+        if not self.sim and self.bluetooth.is_connecting():
+            self._fail_preflight(
+                "Bluetooth speaker setup is busy. Wait for it to finish.",
+                "bluetooth_busy",
+            )
             return
         if not self.sim:
             self.refresh_muse_status()
@@ -625,6 +683,16 @@ class MuseThingDaemon:
         clean = self.store.update(key, value)
         if key == "mic_gain_db":
             self.mic.set_gain_db(float(clean))
+        if key == "output_device" and not self.sim and is_bluetooth_output(clean):
+            mac = mac_from_output_id(clean)
+            connected = any(
+                device.get("mac") == mac and device.get("connected")
+                for device in self.bluetooth.snapshot().get("devices", [])
+            )
+            if mac is not None and not connected:
+                ok, message = self.bluetooth.connect(mac)
+                if not ok and message:
+                    self.toast(message, "warn")
         self.publish_state()
         return clean
 
@@ -633,7 +701,42 @@ class MuseThingDaemon:
             message = "End the conversation before pairing."
             self.toast(message, "warn")
             return False, message
+        if not self.sim and self.bluetooth.is_busy():
+            message = "Finish the Bluetooth speaker setup first."
+            self.toast(message, "warn")
+            return False, message
         ok, message = self.pairing.start(force)
+        self.publish_state()
+        return ok, message
+
+    async def start_bluetooth_scan(self) -> tuple[bool, str | None]:
+        if self._active:
+            message = "End the conversation before scanning for Bluetooth speakers."
+            self.toast(message, "warn")
+            return False, message
+        if self.pairing.is_open() or self.pairing.is_busy():
+            message = "Muse pairing is open. Finish pairing first."
+            self.toast(message, "warn")
+            return False, message
+        ok, message = self.bluetooth.start_scan()
+        self.publish_state()
+        return ok, message
+
+    async def connect_bluetooth(self, mac: object) -> tuple[bool, str | None]:
+        clean = normalize_mac(mac)
+        if clean is None:
+            return False, "That is not a valid Bluetooth address."
+        if self._active:
+            message = "End the conversation before changing Bluetooth audio."
+            self.toast(message, "warn")
+            return False, message
+        if self.pairing.is_open() or self.pairing.is_busy():
+            message = "Muse pairing is open. Finish pairing first."
+            self.toast(message, "warn")
+            return False, message
+        ok, message = self.bluetooth.connect(clean)
+        if not ok and message:
+            self.toast(message, "warn")
         self.publish_state()
         return ok, message
 
@@ -683,6 +786,7 @@ class MuseThingDaemon:
     async def _ticker(self) -> None:
         last_sys = time.monotonic()
         last_muse = time.monotonic()
+        last_bt = time.monotonic()
         while True:
             await asyncio.sleep(0.1)
             now = time.monotonic()
@@ -703,6 +807,12 @@ class MuseThingDaemon:
                 last_muse = now
                 if self.refresh_muse_status():
                     self.publish_state()
+            if now - last_bt >= 15.0:
+                last_bt = now
+                if not self.sim and not (
+                    self.pairing.is_open() or self.pairing.is_busy()
+                ):
+                    self.bluetooth.refresh()
             if self.pairing.is_open() and now - self._last_pair_publish >= 1.0:
                 self._last_pair_publish = now
                 self.publish_state()
@@ -739,17 +849,35 @@ class MuseThingDaemon:
                 "gain_db": self.settings.mic_gain_db,
                 "available": self.mic.available,
             }
-            choice = resolve_output(self.settings.output_device, self._devices)
+            devices = self._output_devices()
+            choice = resolve_output(self.settings.output_device, devices)
+            disconnected_bt = (
+                choice.get("kind") == "bluetooth" and not choice.get("connected")
+            )
             output = {
                 "selected": self.settings.output_device,
                 "resolved": choice.get("id"),
                 "kind": choice.get("kind"),
-                "label": choice.get("label"),
+                "label": (
+                    "Text only" if disconnected_bt else choice.get("label")
+                ),
                 "error": self._output_error,
-                "text_only": choice.get("kind") == "none" or bool(self._output_error),
+                "text_only": (
+                    choice.get("kind") == "none"
+                    or disconnected_bt
+                    or bool(self._output_error)
+                ),
+                "connected": (
+                    bool(choice.get("connected"))
+                    if choice.get("kind") == "bluetooth" else None
+                ),
                 "devices": [
-                    {"id": device["id"], "label": device["label"]}
-                    for device in self._devices
+                    {
+                        key: device[key]
+                        for key in ("id", "label", "kind", "mac", "paired", "connected")
+                        if key in device
+                    }
+                    for device in devices
                 ],
             }
         network = self.net.snapshot() if self.net is not None else dict(self._network_initial)
@@ -790,6 +918,7 @@ class MuseThingDaemon:
             "call": call,
             "muse": dict(self._muse),
             "pairing": {**self.pairing.snapshot(), "simulated": self.sim},
+            "bluetooth": self.bluetooth.snapshot(),
             "audio": {
                 "mic": {**mic_meter, **mic_info},
                 "output": output,

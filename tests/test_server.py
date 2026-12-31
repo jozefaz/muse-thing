@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from musething.audio import SimMic  # noqa: E402
 from musething.daemon import MuseThingDaemon  # noqa: E402
 from musething.server import HttpServer  # noqa: E402
-from test_daemon import ManualBackend  # noqa: E402
+from test_daemon import FakeBluetooth, ManualBackend, bt_device  # noqa: E402
 
 
 class SseReader:
@@ -63,11 +63,12 @@ class SseReader:
 
 
 class ServerTestCase(unittest.IsolatedAsyncioTestCase):
-    async def start_server(self, *, sim=True, backend=None, mic=None):
+    async def start_server(self, *, sim=True, backend=None, mic=None, bluetooth=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         daemon = MuseThingDaemon(
-            sim=sim, state_dir=Path(tmp.name), enable_probes=False, backend=backend, mic=mic
+            sim=sim, state_dir=Path(tmp.name), enable_probes=False, backend=backend, mic=mic,
+            bluetooth=bluetooth,
         )
         await daemon.start()
         self.addAsyncCleanup(daemon.stop)
@@ -127,11 +128,18 @@ class ServerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"/app.js", payload)
         self.assertIn(b'id="avatar-caption"', payload)
         self.assertIn(b'id="hero-caption"', payload)
+        self.assertIn(b'id="bt-card"', payload)
+        self.assertIn(b'id="bt-scan-btn"', payload)
+        self.assertIn(b'data-action="scan-bluetooth"', payload)
+        self.assertNotIn(b"Bluetooth audio comes later", payload)
 
         status, headers, payload = await self.request(port, "GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn("javascript", headers["content-type"])
         self.assertIn(b"/api/events", payload)
+        self.assertIn(b"scan_bluetooth", payload)
+        self.assertIn(b"connect_bluetooth", payload)
+        self.assertIn(b"connect-bluetooth", payload)
 
         status, headers, payload = await self.request(port, "GET", "/style.css")
         self.assertEqual(status, 200)
@@ -155,8 +163,14 @@ class ServerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state["muse"]["paired"])
         self.assertEqual(state["call"]["phase"], "idle")
         self.assertEqual(state["audio"]["mic"]["device"], "Simulator")
-        for key in ("muse", "pairing", "audio", "input", "network", "system", "settings", "choices", "transcript", "caption"):
+        for key in ("muse", "pairing", "bluetooth", "audio", "input", "network", "system", "settings", "choices", "transcript", "caption"):
             self.assertIn(key, state)
+        self.assertTrue(state["bluetooth"]["simulated"])
+        self.assertFalse(state["bluetooth"]["available"])
+        self.assertIn("Simulator", state["bluetooth"]["problem"])
+        self.assertEqual(state["bluetooth"]["devices"], [])
+        self.assertEqual(state["audio"]["output"]["kind"], "sim")
+        self.assertTrue(state["audio"]["output"]["text_only"])
         self.assertNotIn("access_token", json.dumps(state))
 
         status, data = await self.post_json(port, "/api/action", {"action": "set_tab", "tab": "settings"})
@@ -192,6 +206,36 @@ class ServerTestCase(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual((status, data["ok"]), (200, True))
 
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "set_setting", "key": "output_device", "value": "bt:aa:bb:cc:dd:ee:ff",
+        })
+        self.assertEqual((status, data["ok"], data["value"]), (200, True, "bt:AA:BB:CC:DD:EE:FF"))
+        state = await self.get_json(port, "/api/state")
+        self.assertEqual(state["settings"]["output_device"], "bt:AA:BB:CC:DD:EE:FF")
+
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "set_setting", "key": "output_device", "value": "bt:nope",
+        })
+        self.assertEqual(status, 400)
+
+        status, data = await self.post_json(port, "/api/action", {"action": "scan_bluetooth"})
+        self.assertEqual((status, data["ok"]), (200, False))
+        self.assertIn("simulated", data["error"].lower())
+
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "connect_bluetooth", "mac": "AA:BB:CC:DD:EE:FF",
+        })
+        self.assertEqual((status, data["ok"]), (200, False))
+        self.assertIn("simulated", data["error"].lower())
+
+        for bad in (None, "nope", "AA:BB:CC:DD:EE", 123):
+            with self.subTest(bad=bad):
+                status, data = await self.post_json(port, "/api/action", {
+                    "action": "connect_bluetooth", "mac": bad,
+                })
+                self.assertEqual(status, 400)
+                self.assertFalse(data["ok"])
+
         status, data = await self.post_json(port, "/api/action", {"action": "refresh"})
         self.assertEqual((status, data["ok"]), (200, True))
 
@@ -206,6 +250,46 @@ class ServerTestCase(unittest.IsolatedAsyncioTestCase):
 
         status, headers, payload = await self.request(port, "POST", "/api/action", raw=b"{bad json")
         self.assertEqual(status, 400)
+
+    async def test_device_bluetooth_scan_connect_and_routing(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, paired=False, connected=False)])
+        daemon, port = await self.start_server(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        daemon._devices = []
+        fake.on_connected = daemon._bluetooth_connected
+        state = await self.get_json(port, "/api/state")
+        self.assertEqual(state["mode"], "device")
+        self.assertTrue(state["bluetooth"]["available"])
+        self.assertEqual([d["mac"] for d in state["bluetooth"]["devices"]], [mac])
+        out = state["audio"]["output"]
+        self.assertEqual((out["kind"], out["text_only"]), ("none", True))
+
+        status, data = await self.post_json(port, "/api/action", {"action": "scan_bluetooth"})
+        self.assertEqual((status, data["ok"]), (200, True))
+        self.assertEqual(fake.scans, 1)
+
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "connect_bluetooth", "mac": mac.lower(),
+        })
+        self.assertEqual((status, data["ok"]), (200, True))
+        self.assertEqual(fake.connect_calls, [mac])
+
+        state = await self.get_json(port, "/api/state")
+        out = state["audio"]["output"]
+        self.assertEqual((out["kind"], out["resolved"], out["connected"], out["text_only"]),
+                         ("bluetooth", "bt:" + mac, True, False))
+        self.assertEqual(state["settings"]["output_device"], "bt:" + mac)
+
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "connect_bluetooth", "mac": "bad",
+        })
+        self.assertEqual(status, 400)
+        self.assertFalse(data["ok"])
+
+        status, data = await self.post_json(port, "/api/action", {"action": "refresh"})
+        self.assertEqual((status, data["ok"]), (200, True))
 
     async def test_simulated_input_and_presets(self):
         daemon, port = await self.start_server()

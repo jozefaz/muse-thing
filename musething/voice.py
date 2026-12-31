@@ -411,6 +411,11 @@ class RealMuseBackend:
     name = "muse"
     sim = False
 
+    def __init__(self, output_devices=None) -> None:
+        # The daemon passes a provider that includes connected Bluetooth
+        # outputs.  Tests and standalone use get ALSA playback devices only.
+        self._output_devices = output_devices or list_playback_devices
+
     async def run(self, *, mic, settings: Settings, hooks: CallHooks) -> str:
         try:
             from musegadget import __version__ as sdk_version, config, identity, muse_api
@@ -542,7 +547,7 @@ class RealMuseBackend:
                     "transport",
                 ) from exc
 
-            choice = resolve_output(settings.output_device, list_playback_devices())
+            choice = resolve_output(settings.output_device, self._output_devices())
             output = make_output(choice, on_fail=hooks.output_failed)
             output.start()
 
@@ -597,7 +602,7 @@ SIM_ANSWERS = (
     "Hi, I'm Muse. This is the demo voice on your Car Thing. Press the dial again when you want to hang up.",
     "I hear you through the microphone array. Turn the wheel to scroll, and press the dial to start or end a conversation.",
     "Your dashboard shows the network, audio, and system status. Open Settings to change the microphone gain or the audio output.",
-    "Car Thing has no built-in speaker, so my words show as live captions on the Avatar. Connect a USB audio output for sound today; audio over Bluetooth comes later. The full transcript is always in Chat.",
+    "Car Thing has no built-in speaker, so my words always show as live captions on the Avatar. Connect a USB audio output or a Bluetooth speaker in Settings for sound. The full transcript is always in Chat.",
 )
 
 

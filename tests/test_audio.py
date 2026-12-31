@@ -20,6 +20,7 @@ from musething.audio import (  # noqa: E402
     Resampler16to24,
     ResilientOutput,
     SimMic,
+    make_output,
     parse_asound_cards,
     parse_asound_pcm,
     resolve_output,
@@ -236,6 +237,7 @@ class DeviceParsingTests(unittest.TestCase):
         self.assertEqual(card_map[1], "USB Condenser Microphone")
         devices = parse_asound_pcm(pcm, cards)
         self.assertEqual([d["id"] for d in devices], ["plughw:0,0", "plughw:1,1"])
+        self.assertTrue(all(d["kind"] == "device" for d in devices))
         self.assertIn("USB Audio Device", devices[0]["label"])
         self.assertIn("USB Condenser Microphone", devices[1]["label"])
 
@@ -264,6 +266,71 @@ class DeviceParsingTests(unittest.TestCase):
         self.assertIn("not detected", missing["label"])
         self.assertEqual(resolve_output("auto", [])["kind"], "none")
         self.assertEqual(resolve_output("auto", devices[:1])["id"], "plughw:0,0")
+
+    def test_resolve_bluetooth_output_and_auto_priority(self):
+        usb = {
+            "id": "plughw:1,0", "kind": "device", "card": 1, "device": 0,
+            "label": "USB DAC (plughw:1,0)",
+        }
+        internal = {
+            "id": "plughw:0,0", "kind": "device", "card": 0, "device": 0,
+            "label": "Internal (plughw:0,0)",
+        }
+        mac = "AA:BB:CC:DD:EE:FF"
+        connected_bt = {
+            "id": "bt:" + mac, "kind": "bluetooth", "mac": mac,
+            "label": "Kitchen (Bluetooth)", "paired": True, "connected": True,
+        }
+        offline_bt = {
+            "id": "bt:11:22:33:44:55:66", "kind": "bluetooth",
+            "mac": "11:22:33:44:55:66", "label": "Garage (Bluetooth)",
+            "paired": True, "connected": False,
+        }
+
+        auto = resolve_output("auto", [internal, usb, connected_bt, offline_bt])
+        self.assertEqual((auto["kind"], auto["id"], auto["connected"], auto["auto"]),
+                         ("bluetooth", "bt:" + mac, True, True))
+        self.assertTrue(auto["mac"] == mac)
+
+        # Paired but disconnected Bluetooth is skipped by auto.
+        auto_usb = resolve_output("auto", [internal, usb, offline_bt])
+        self.assertEqual((auto_usb["kind"], auto_usb["id"]), ("device", "plughw:1,0"))
+        self.assertEqual(resolve_output("auto", [internal, offline_bt])["id"], "plughw:0,0")
+        self.assertEqual(resolve_output("auto", [offline_bt])["kind"], "none")
+
+        explicit = resolve_output("bt:" + mac, [connected_bt])
+        self.assertEqual((explicit["kind"], explicit["id"], explicit["connected"]),
+                         ("bluetooth", "bt:" + mac, True))
+        offline = resolve_output("bt:" + mac, [offline_bt])
+        self.assertEqual((offline["kind"], offline["connected"]), ("bluetooth", False))
+        missing = resolve_output("bt:" + mac, [])
+        self.assertEqual(missing["kind"], "bluetooth")
+        self.assertFalse(missing["connected"])
+        self.assertIn("not connected", missing["label"])
+
+    def test_make_output_uses_bluealsa_or_null_for_bluetooth(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        connected = make_output({
+            "kind": "bluetooth", "id": "bt:" + mac, "mac": mac, "connected": True,
+        })
+        self.assertIsInstance(connected, ResilientOutput)
+        self.assertIsInstance(connected.inner, AplayOutput)
+        self.assertEqual(connected.inner.device, f"bluealsa:DEV={mac},PROFILE=a2dp")
+
+        offline = make_output({
+            "kind": "bluetooth", "id": "bt:" + mac, "mac": mac, "connected": False,
+        })
+        self.assertIsInstance(offline.inner, NullOutput)
+
+        missing = make_output({"kind": "bluetooth", "id": "bt:" + mac, "connected": False})
+        self.assertIsInstance(missing.inner, NullOutput)
+
+        usb = make_output({"kind": "device", "id": "plughw:1,0"})
+        self.assertIsInstance(usb.inner, AplayOutput)
+        self.assertEqual(usb.inner.device, "plughw:1,0")
+
+        none = make_output({"kind": "none"})
+        self.assertIsInstance(none.inner, NullOutput)
 
 
 if __name__ == "__main__":
