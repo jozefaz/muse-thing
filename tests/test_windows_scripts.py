@@ -699,7 +699,9 @@ class WindowsScriptTests(unittest.TestCase):
         self.assertIn('Podman kas build failed with exit code 7', failed.stdout + failed.stderr)
 
         no_podman_env = self.env.copy()
-        no_podman_env['PATH'] = os.pathsep.join(['/usr/bin', '/bin'])
+        no_podman_bin = self.temp / 'no-podman-bin'
+        no_podman_bin.mkdir()
+        no_podman_env['PATH'] = str(no_podman_bin)
         missing = self.run_script(
             repo / 'scripts' / 'build-windows.ps1',
             ['-Method', 'podman', '-SkipDiskCheck'],
