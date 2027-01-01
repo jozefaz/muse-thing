@@ -100,6 +100,11 @@ resolution.*
   generated chime audio, offline fallback, and disconnect use fake backends and
   simulator copy. The test chime through `aplay`, real output volume, and BlueZ
   `Disconnect` behavior still need hardware validation.
+- **Hardware prep docs.** Build, flash, and bench steps are in
+  [docs/hardware-validation-runbook.md](docs/hardware-validation-runbook.md).
+  Ranked follow-up tasks are in
+  [docs/muse-thing-followups.md](docs/muse-thing-followups.md). Neither has
+  been run on a real Car Thing yet.
 - **Key timing is not hardware-verified.** Key down/up, hold tracking, overlays,
   and wheel/Dial focus are tested on the host and in the simulator. Real evdev
   repeat behavior, long-press comfort, and wheel detent feel are unverified on
@@ -138,6 +143,8 @@ kas/musething.yml          kas manifest pinned to yocto-superbird
 scripts/sdk-check.sh       Builds the pinned SDK in a venv; runs contract tests
 Justfile                   sim, test, sdk-check, check, build, shell, flash helpers
 docs/screenshots/          Simulator screenshots at 800×480
+docs/hardware-validation-runbook.md  Build, flash, device checks, evidence table
+docs/muse-thing-followups.md         Ranked task tracker and prep status
 docs/carthing-ecosystem.md Existing Car Thing code, hardware fit, SDK build chain
 docs/muse-thing-experience-spec.md   Complete end-to-end experience spec (Round 1, target)
 docs/muse-thing-charm-brainstorm.md  Round 2 Muse charm and gadget opportunity brainstorm
