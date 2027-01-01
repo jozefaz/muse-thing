@@ -649,7 +649,10 @@ are published to GitHub Pages.
 | Image build | `just build` | all targets built | | |
 | Rootfs headroom | build size report | fits 516 MiB slot | | |
 | Kernel config | grep built `.config` | both options `=y` | | |
-| Flash dev image | `flashthing-cli …dev…zip` | boots | | |
+| Flash dev image (Linux) | Section 2.2: `flashthing-cli …dev…zip` | boots | | |
+| Windows native flashing | Section 2.3: `flashthing-cli $env:USERPROFILE\Downloads\musething-dev-image-superbird-flashthing.zip` | prints `done!`; device boots | | |
+| WSL2 USB flashing | Section 2.4: PowerShell `usbipd bind --busid <BUSID>` once, then `usbipd attach --wsl --busid <BUSID> --auto-attach`; Ubuntu `flashthing-cli …dev…zip`; PowerShell `usbipd detach --busid <BUSID>` if still attached | prints `done!`; device boots | | |
+| Windows USB networking | Section 2.5: `Get-NetAdapter`; `ipconfig`; `ssh root@musething.local` | USB Ethernet adapter gets an IP; SSH works via `musething.local` or its IP | | |
 | Browser flasher | Section 2.6.1 on Windows; record in Section 2.6.2 | flashes dev zip; boots; doctor passes | Pending | |
 | Service health | `systemctl status …` | active | | |
 | Doctor | `musething-doctor` | no FAIL | | |
