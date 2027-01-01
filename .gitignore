@@ -17,3 +17,6 @@ sources/
 ccache/
 .kas/
 sstate-cache/
+
+# Copied from the latest GitHub Release during Pages deploy
+docs/flasher/latest-dev.json

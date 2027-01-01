@@ -391,8 +391,9 @@ name does not resolve, find the address on the host USB interface or use UART.
 
 The static page in `docs/flasher/` uses FlashThing WebUSB. It reads a locally
 selected dev image zip in the browser, validates `meta.json`, checks that its
-payload files are present, and flashes the Car Thing in maskrom mode. It needs
-no back-end server. Open it on GitHub Pages (the workflow
+payload files are present, and flashes the Car Thing in maskrom mode. It also
+has an optional Muse SDK token field that stages the token in the image for
+first-boot import. It needs no back-end server. Open it on GitHub Pages (the workflow
 `.github/workflows/pages.yml` publishes `docs/`; set the Pages source to
 **GitHub Actions**) or serve `docs/` locally:
 
@@ -443,13 +444,28 @@ the outcome in Section 2.6.2.
    You can also run `py -m http.server 8000 --directory docs` manually, but
    the launcher guarantees the `application/wasm` MIME type for the FlashThing
    module. Check that the status chip says **WebUSB ready**. If it says **WebUSB
-   unavailable**, use Chrome or Edge over HTTPS or localhost.
+   unavailable**, use Chrome or Edge over HTTPS or localhost. With a published
+   dev release, the **Latest published dev image** card shows the tag, version,
+   commit, size, hardware status, and SHA-256.
 
-3. **Select the dev zip.** Click **Select image ZIP** (or drop the zip on the
-   box) and choose `musething-dev-image-superbird-flashthing.zip`. Wait for
-   **Image checked. Put the Car Thing in maskrom mode, then click Flash Car
-   Thing.** Check the Image, Version, Description, Steps, and Payload rows.
-   **Flash Car Thing** is now enabled.
+3. **Select the dev zip and check its checksum.** Click **Select image ZIP**
+   (or drop the zip on the box) and choose
+   `musething-dev-image-superbird-flashthing.zip`. Wait for the **Image
+   checked** message. Paste the `.sha256` line into **Verify the release
+   checksum**, or
+   click **Use this checksum** on the latest release card before selecting the
+   file. Confirm the Checksum row says **Matches expected checksum** and the
+   note says **Checksum matches**. A mismatch or invalid checksum disables
+   **Flash Car Thing**; download the file again and recheck. Check the Image,
+   Version, Description, Steps, and Payload rows. **Flash Car Thing** is now
+   enabled.
+
+   Optional token test (mainline `metadataVersion: 2` images only): paste the
+   Muse SDK token into **Muse SDK token (API key)**. Confirm the field masks
+   the value, **Show** reveals it, and a valid token shows **Token looks
+   valid. It will be added on first boot.** Clear the field to test a flash
+   without a token. With a token, the step count increases by one after the
+   flash starts, and the field clears after **Flash complete.**
 
 4. **Enter maskrom mode.** Follow Section 2.1: unplug USB, hold presets **1**
    and **4**, plug the USB-C data cable into the laptop, keep holding until
@@ -514,7 +530,10 @@ the outcome in Section 2.6.2.
    musething-doctor
    ```
 
-   Expected: SSH works and the doctor has no FAIL lines.
+   Expected: SSH works and the doctor has no FAIL lines. If you pasted a token,
+   run `musething-setup --show`; it must show `SDK token: present` and must not
+   print the token. Run `systemctl status musething-import-token` and confirm
+   the raw `env` partition tail at offset `size - 4096` is zero after import.
 
 9. **If the flash stops.** Capture the red message under **Flash stopped.** and
    the activity log. Then click **Try again**, **Flash Car Thing**, and
@@ -553,6 +572,7 @@ PR/notes. Files under `docs/` are published to GitHub Pages.
 | Reconnect prompt handled (yes/no/not shown) | |
 | Device rebooted and SSH worked | |
 | `musething-doctor` result | |
+| Optional token field imported the SDK token on first boot (yes/no/not tested) | |
 | Overall result (Pass/Fail) | Pending (run Section 2.6.1) |
 | Notes, error text, log/screenshot path | |
 
@@ -748,6 +768,7 @@ are published to GitHub Pages.
 | WSL2 USB flashing | Section 2.4: PowerShell `usbipd bind --busid <BUSID>` once, then `usbipd attach --wsl --busid <BUSID> --auto-attach`; Ubuntu `flashthing-cli …dev…zip`; PowerShell `usbipd detach --busid <BUSID>` if still attached | prints `done!`; device boots | | |
 | Windows USB networking | Section 2.5: `Get-NetAdapter`; `ipconfig`; `ssh root@musething.local` | USB Ethernet adapter gets an IP; SSH works via `musething.local` or its IP | | |
 | Browser flasher | Section 2.6.1 on Windows; record in Section 2.6.2 | flashes dev zip; boots; doctor passes | Pending | |
+| Browser flasher token field | Section 2.6.1 step 3 and step 8 | `musething-setup --show` shows token present; staged block erased | Pending | |
 | Service health | `systemctl status …` | active | | |
 | Doctor | `musething-doctor` | no FAIL | | |
 | Panel/touch | visual/tap check | 800x480, taps work | | |

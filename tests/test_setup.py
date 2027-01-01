@@ -79,6 +79,109 @@ class SetupTests(unittest.TestCase):
             # The previous good token is unchanged.
             self.assertEqual((self.dir / "sdk_token").read_text().strip(), TOKEN)
 
+    def test_token_block_roundtrip_and_checksum(self):
+        block = setup.encode_token_block(TOKEN)
+        self.assertEqual(len(block), 4096)
+        self.assertEqual(block[:8], b"MUSETOK1")
+        self.assertEqual(int.from_bytes(block[8:12], "little"), 48)
+        self.assertEqual(int.from_bytes(block[12:16], "little"), 0xF1FD6CE8)
+        self.assertEqual(setup.decode_token_block(block), TOKEN)
+        damaged = bytearray(block)
+        damaged[20] ^= 1
+        self.assertIsNone(setup.decode_token_block(bytes(damaged)))
+        padding = bytearray(block)
+        padding[-1] = 1
+        self.assertIsNone(setup.decode_token_block(bytes(padding)))
+        self.assertIsNone(setup.decode_token_block(b"x" * 4096))
+
+    def test_import_flash_token_saves_and_erases_staging(self):
+        env = Path(self.tmp.name) / "env.img"
+        env.write_bytes(b"\0" * 4096 + setup.encode_token_block(TOKEN))
+        self.assertEqual(setup.import_flash_token(self.dir, env), "imported")
+        token_path = self.dir / "sdk_token"
+        self.assertEqual(token_path.read_text().strip(), TOKEN)
+        self.assertEqual(stat.S_IMODE(os.stat(token_path).st_mode), 0o600)
+        self.assertEqual(env.read_bytes()[-4096:], b"\0" * 4096)
+
+        self.assertEqual(setup.import_flash_token(self.dir, env), "missing")
+        self.assertEqual(token_path.read_text().strip(), TOKEN)
+
+        token2 = "mgst_" + "B" * 42 + "A"
+        env.write_bytes(b"\0" * 4096 + setup.encode_token_block(token2))
+        self.assertEqual(setup.import_flash_token(self.dir, env), "imported")
+        self.assertEqual(token_path.read_text().strip(), token2)
+        self.assertEqual(env.read_bytes()[-4096:], b"\0" * 4096)
+
+    def test_import_flash_token_rejects_damaged_block(self):
+        env = Path(self.tmp.name) / "env.img"
+        block = bytearray(setup.encode_token_block(TOKEN))
+        block[20] ^= 1
+        env.write_bytes(b"\0" * 4096 + bytes(block))
+        with self.assertRaises(ValueError):
+            setup.import_flash_token(self.dir, env)
+        self.assertFalse((self.dir / "sdk_token").exists())
+
+    def test_import_flash_token_missing_device_fails_instead_of_silent_skip(self):
+        missing = Path(self.tmp.name) / "no-env.img"
+        with self.assertRaises(FileNotFoundError):
+            setup.import_flash_token(self.dir, missing, wait_s=0)
+        self.assertFalse((self.dir / "sdk_token").exists())
+
+    def test_import_flash_token_clear_failure_does_not_save(self):
+        env = Path(self.tmp.name) / "env.img"
+        block = setup.encode_token_block(TOKEN)
+        env.write_bytes(b"\0" * 4096 + block)
+        with mock.patch.object(setup, "clear_flash_block", side_effect=OSError("read only")):
+            with self.assertRaises(OSError):
+                setup.import_flash_token(self.dir, env, wait_s=0)
+        self.assertFalse((self.dir / "sdk_token").exists())
+        self.assertEqual(env.read_bytes()[-4096:], block)
+
+    def test_import_flash_token_save_failure_restores_block(self):
+        env = Path(self.tmp.name) / "env.img"
+        block = setup.encode_token_block(TOKEN)
+        env.write_bytes(b"\0" * 4096 + block)
+        with mock.patch.object(setup, "save_token", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                setup.import_flash_token(self.dir, env, wait_s=0)
+        self.assertFalse((self.dir / "sdk_token").exists())
+        self.assertEqual(env.read_bytes()[-4096:], block)
+
+    def test_cli_import_flash_token(self):
+        env = Path(self.tmp.name) / "env.img"
+        env.write_bytes(b"\0" * 4096 + setup.encode_token_block(TOKEN))
+        environ = {
+            "MUSEGADGET_STATE_DIR": str(self.dir),
+            "MUSEGADGET_FLASH_DEVICE": str(env),
+            "MUSEGADGET_FLASH_WAIT_S": "0",
+        }
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, environ):
+            with contextlib.redirect_stdout(out):
+                code = setup.main(["--import-flash-token"])
+        self.assertEqual(code, 0)
+        self.assertNotIn(TOKEN, out.getvalue())
+        self.assertIn("imported", out.getvalue())
+        self.assertEqual((self.dir / "sdk_token").read_text().strip(), TOKEN)
+        self.assertEqual(env.read_bytes()[-4096:], b"\0" * 4096)
+
+        env.unlink()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, environ):
+            with contextlib.redirect_stderr(out):
+                code = setup.main(["--import-flash-token"])
+        self.assertEqual(code, 1)
+        self.assertIn("Could not import", out.getvalue())
+        self.assertEqual((self.dir / "sdk_token").read_text().strip(), TOKEN)
+
+        env.write_bytes(b"\0" * 8192)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, environ):
+            with contextlib.redirect_stdout(out):
+                code = setup.main(["--import-flash-token"])
+        self.assertEqual(code, 0)
+        self.assertIn("No flash-staged SDK token found", out.getvalue())
+
     def test_cli_status_without_token(self):
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"MUSEGADGET_STATE_DIR": str(self.dir)}):

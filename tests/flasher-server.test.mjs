@@ -89,7 +89,7 @@ test('serves the flasher page and JavaScript with expected headers', async () =>
     const script = await fetch(`${base}/flasher/flasher.js`);
     assert.equal(script.status, 200);
     assert.equal(script.headers.get('content-type'), 'text/javascript; charset=utf-8');
-    assert.match(await script.text(), /FlashThing/);
+    assert.match(await script.text(), /latest-dev\.json/);
 
     const wasm = await fetch(`${base}/flasher/vendor/flashthing/flashthing_wasm_bg.wasm`, { method: 'HEAD' });
     assert.equal(wasm.status, 200);

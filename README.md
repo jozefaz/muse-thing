@@ -110,8 +110,9 @@ resolution.*
   repeat behavior, long-press comfort, and wheel detent feel are unverified on
   Car Thing hardware.
 - **No wake word yet.** Start and end calls with the dial, Back, or the UI.
-- **No on-screen keyboard.** The faceplate has no text inputs, so the SDK token
-  is written from a shell with `musething-setup`.
+- **No on-screen keyboard.** The faceplate has no text inputs. Add the SDK token
+  in the web flasher's optional Muse SDK token field, or write it from a shell
+  with `musething-setup`.
 - The real Muse backend is checked against the pinned SDK by host contract
   tests (including Python 3.14), but it was not run against Muse cloud from
   this workspace (no token or pairing) or on Car Thing hardware. BLE pairing on
@@ -147,7 +148,7 @@ scripts/flash-windows.ps1  Windows: flash an image ZIP with flashthing-cli
 scripts/build-windows.ps1  Windows: build with local Podman or GitHub Actions
 scripts/serve-flasher.mjs  Local static flasher server for docs/
 Justfile                   sim, test, sdk-check, check, build, shell, flash helpers
-.github/workflows/pages.yml Publish docs/ to GitHub Pages on branch push
+.github/workflows/pages.yml Publish docs/ to GitHub Pages on branch push and release changes
 docs/screenshots/          Simulator screenshots at 800×480
 docs/flasher/              Static FlashThing WebUSB flasher page for GitHub Pages
 docs/hardware-validation-runbook.md  Build, flash, device checks, evidence table
@@ -311,20 +312,27 @@ Every Muse gadget needs an SDK token from
 [gadgets.muse.ai](https://gadgets.muse.ai/settings/sdk-tokens) and pairing with
 the Muse app on a phone.
 
-1. On the device (SSH over USB in device mode, or UART), store the token:
+1. Add the token during the browser flash, or store it on the device.
 
-   ```sh
-   musething-setup --sdk-token mgst_...
-   # or read it from a file
-   musething-setup --sdk-token-file /tmp/token
-   musething-setup --show
-   ```
+   - **During a browser flash:** paste the token into the flasher's optional
+     **Muse SDK token (API key)** field before flashing. The page adds a 4 KiB
+     token block to the image, and `musething-import-token.service` imports it
+     into `/var/lib/musegadget/sdk_token` on first boot, then erases the block.
+   - **On the device (SSH over USB in device mode, or UART):**
+
+     ```sh
+     musething-setup --sdk-token mgst_...
+     # or read it from a file
+     musething-setup --sdk-token-file /tmp/token
+     musething-setup --show
+     ```
 
    The helper validates the token, writes it atomically to
    `/var/lib/musegadget/sdk_token` with mode 0600, and never prints it. The same
    directory holds the SDK pairing store. Override the directory with
    `MUSEGADGET_STATE_DIR` for testing. The token is never stored in this repo or
-   in the UI.
+   persisted by the faceplate UI. The web flasher keeps it only in the page
+   memory, clears the field after a successful flash, and never logs it.
 
 2. Restart the daemon (`systemctl restart musethingd`) if it is already running,
    then open **Settings → Muse pairing → Pair with Muse**. Muse Thing opens a
@@ -440,17 +448,41 @@ flashthing-cli build/tmp/deploy/images/superbird/musething-prod-image-superbird-
 
 `docs/flasher/` is a static browser flasher built on FlashThing WebUSB. The
 GitHub Actions workflow in `.github/workflows/pages.yml` publishes `docs/` to
-GitHub Pages on every branch push and on manual runs. It needs no back-end
-server. Set **Settings → Pages → Build and deployment → Source** to **GitHub
-Actions** once. The site redirects from the root to `/flasher/`. The page reads
-a locally selected dev zip, validates its `meta.json`, checks that the
-referenced payload files are present, and flashes the Car Thing in maskrom mode
-from desktop Chrome or Edge. Try it locally:
+GitHub Pages on every branch push, on release changes, and on manual runs. It
+needs no back-end server. Set **Settings → Pages → Build and deployment →
+Source** to **GitHub Actions** once. The site redirects from the root to
+`/flasher/`. On each deploy, the Pages workflow copies the latest dev image
+manifest from Releases to `docs/flasher/latest-dev.json`, so the page can show
+the latest tag, version, commit, size, hardware status, download link, and
+checksum. The page reads a dev ZIP that you select from Releases or your own
+build output, validates its `meta.json`, checks that the referenced payload
+files are present, computes the file's SHA-256 in the browser in 4 MiB chunks,
+and compares it with a checksum you paste (or take from the latest release
+card). A mismatch disables **Flash Car Thing**. It flashes the Car Thing in
+maskrom mode from desktop Chrome or Edge.
+
+The page has an optional **Muse SDK token (API key)** field. When filled, it
+checks the token format, reads the `env` partition location from the WIC GPT,
+and adds one `writeUserArea` step. It needs a mainline `metadataVersion: 2`
+WIC image; the prod and dev images use that format. That step writes a 4 KiB token block to the
+tail of the `env` partition (free space in the VFAT image). The token stays in
+the browser tab and is sent only over USB. It is never uploaded or logged. On
+first boot, `musething-import-token.service` runs
+`musething-setup --import-flash-token`, saves the token with mode 0600, and
+erases the block. A reflash without a token leaves an existing saved token
+alone. This path has unit tests but is not yet tested on a Car Thing. Try the
+page locally:
 
 ```bash
-python3 -m http.server 8000 --directory docs
-# open http://127.0.0.1:8000/flasher/
+node scripts/serve-flasher.mjs
+# open http://localhost:8000/flasher/
 ```
+
+`scripts/serve-flasher.mjs` serves only `docs/`, binds `127.0.0.1`, and sends
+`application/wasm` for the FlashThing module. The older
+`python3 -m http.server 8000 --directory docs` also works on Linux. On Windows,
+run `powershell -ExecutionPolicy Bypass -File .\scripts\start-flasher.ps1` to
+start the server, check for maskrom mode, and open Chrome or Edge.
 
 After flashing, the device boots as `musething.local` over USB-CDC-NCM. Connect
 with `ssh root@musething.local` (the BSP sets an empty root password on these
@@ -466,8 +498,9 @@ images; change it if you expose the device).
 - `recipes-extended/musething/musething_0.1.0.bb`: builds from this working tree
   (`externalsrc`), installs Python files to `/usr/lib/musething/musething`, the
   faceplate to `/usr/share/musething/web`, helpers to `/usr/bin`, the
-  `musethingd.service` unit, the Chromium kiosk drop-in, and the USB Ethernet
-  network file. Runtime dependencies include `bluealsa`, `python3-dbus`, and
+  `musethingd.service` and `musething-import-token.service` units, the Chromium
+  kiosk drop-in, and the USB Ethernet network file. Runtime dependencies
+  include `bluealsa`, `python3-dbus`, and
   `python3-pygobject` for Bluetooth speaker control. The service starts after
   and wants `bluealsa.service`; `packagegroup-musething-core` includes
   `bluealsa`.
@@ -538,7 +571,7 @@ when playback is flushed.
 python3 -m unittest discover -s tests -v
 python3 -m compileall -q musething tests
 node --check web/app.js
-node --test tests/flasher-zip.test.mjs tests/flasher-core.test.mjs
+node --test tests/flasher-zip.test.mjs tests/flasher-core.test.mjs tests/flasher-server.test.mjs
 just sdk-check     # optional: build the pinned SDK in a venv, run contract tests
 ```
 
@@ -572,14 +605,20 @@ The default host suite uses only the Python standard library. It covers:
   disconnect, `bt:MAC` settings, setup wizard actions/step validation, output
   volume, speaker test, and Refresh devices), simulator input,
   SSE state/meter/wheel events, and device-mode rejection of input injection;
-- SDK token validation/storage helper, SDK event normalization, hooks, sim
-  status, and pairing controller.
+- SDK token validation/storage helper, flash-staged token block import and
+  clearing, SDK event normalization, hooks, sim status, and pairing
+  controller.
 
 `tests/flasher-zip.test.mjs` covers the static flasher ZIP reader: stored and
 deflated entries, streaming reads, ZIP64 archives, missing-file errors,
 zero-size entries, and checksum and size checks. `tests/flasher-core.test.mjs`
 covers `meta.json` validation, FlashThing step rules, step labels, error
-messages, and progress formatters.
+messages, progress formatters, token format and block checksums, GPT parsing,
+the token flash step, streaming SHA-256, checksum parsing and comparison, and
+release manifest validation. `tests/flasher-server.test.mjs` covers the local
+flasher server: MIME types including `application/wasm`, redirects, HEAD and
+405 responses, path traversal and symlink escape blocking, and directory
+indexes.
 
 `tests/test_sdk_contract.py` adds contract tests that run only when
 `musegadget` is importable; without the SDK they are skipped. With the SDK they

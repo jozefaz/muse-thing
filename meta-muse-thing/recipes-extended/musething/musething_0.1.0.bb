@@ -16,7 +16,7 @@ SRC_URI = ""
 
 PV = "0.1.0"
 
-SYSTEMD_SERVICE:${PN} = "musethingd.service"
+SYSTEMD_SERVICE:${PN} = "musethingd.service musething-import-token.service"
 SYSTEMD_AUTO_ENABLE = "enable"
 
 # alsa-utils-aplay ships both aplay and arecord in the pinned oe-core recipe.
@@ -51,6 +51,8 @@ do_install() {
     install -d ${D}${systemd_system_unitdir}
     install -m 0644 ${THISDIR}/files/musethingd.service \
         ${D}${systemd_system_unitdir}/musethingd.service
+    install -m 0644 ${THISDIR}/files/musething-import-token.service \
+        ${D}${systemd_system_unitdir}/musething-import-token.service
 
     # Hold the Chromium kiosk until the daemon answers on loopback.
     install -d ${D}${systemd_system_unitdir}/chromium-kiosk.service.d
@@ -70,6 +72,7 @@ FILES:${PN} = " \
     ${bindir}/musething-setup \
     ${bindir}/musething-wait \
     ${systemd_system_unitdir}/musethingd.service \
+    ${systemd_system_unitdir}/musething-import-token.service \
     ${systemd_system_unitdir}/chromium-kiosk.service.d/10-musething.conf \
     ${sysconfdir}/systemd/network/20-musething-usb-ethernet.network \
 "

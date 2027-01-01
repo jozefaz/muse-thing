@@ -1,0 +1,14 @@
+[Unit]
+Description=Import Muse SDK token staged during USB flash
+After=local-fs.target systemd-udevd.service
+Before=musethingd.service
+RequiresMountsFor=/var/lib/musegadget
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/musething-setup --import-flash-token
+StateDirectory=musegadget
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
