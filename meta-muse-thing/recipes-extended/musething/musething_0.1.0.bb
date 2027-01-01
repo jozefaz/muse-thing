@@ -16,6 +16,10 @@ SRC_URI = ""
 
 PV = "0.1.0"
 
+# Written by the release workflow before a CI build. Local builds use a small
+# marker file instead of a stale CI identity.
+MUSETHING_BUILD_INFO ?= "${EXTERNALSRC}/build-release-info.json"
+
 SYSTEMD_SERVICE:${PN} = "musethingd.service musething-import-token.service"
 SYSTEMD_AUTO_ENABLE = "enable"
 
@@ -46,6 +50,7 @@ do_install() {
     install -d ${D}${bindir}
     install -m 0755 ${THISDIR}/files/musethingd ${D}${bindir}/musethingd
     install -m 0755 ${THISDIR}/files/musething-setup ${D}${bindir}/musething-setup
+    install -m 0755 ${THISDIR}/files/musething-doctor ${D}${bindir}/musething-doctor
     install -m 0755 ${THISDIR}/files/musething-wait ${D}${bindir}/musething-wait
 
     install -d ${D}${systemd_system_unitdir}
@@ -63,6 +68,14 @@ do_install() {
     install -d ${D}${sysconfdir}/systemd/network
     install -m 0644 ${THISDIR}/files/20-musething-usb-ethernet.network \
         ${D}${sysconfdir}/systemd/network/20-musething-usb-ethernet.network
+
+    install -d ${D}${sysconfdir}
+    if [ -f "${MUSETHING_BUILD_INFO}" ]; then
+        install -m 0644 "${MUSETHING_BUILD_INFO}" ${D}${sysconfdir}/musething-build.json
+    else
+        printf '%s\n' '{"schema":1,"source":"local"}' > ${D}${sysconfdir}/musething-build.json
+        chmod 0644 ${D}${sysconfdir}/musething-build.json
+    fi
 }
 
 FILES:${PN} = " \
@@ -70,9 +83,11 @@ FILES:${PN} = " \
     ${datadir}/musething/web \
     ${bindir}/musethingd \
     ${bindir}/musething-setup \
+    ${bindir}/musething-doctor \
     ${bindir}/musething-wait \
     ${systemd_system_unitdir}/musethingd.service \
     ${systemd_system_unitdir}/musething-import-token.service \
     ${systemd_system_unitdir}/chromium-kiosk.service.d/10-musething.conf \
     ${sysconfdir}/systemd/network/20-musething-usb-ethernet.network \
+    ${sysconfdir}/musething-build.json \
 "

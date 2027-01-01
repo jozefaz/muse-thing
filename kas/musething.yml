@@ -6,6 +6,13 @@ header:
 
 distro: musething
 
+# Optional shared build cache. Null means: forward only when the caller sets
+# the variable (the release workflow uses MUSETHING_SSTATE_DIR and
+# MUSETHING_DL_DIR repository variables).
+env:
+  SSTATE_DIR: null
+  DL_DIR: null
+
 target:
   - musething-prod-image
   - musething-dev-image

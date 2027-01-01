@@ -10,7 +10,13 @@ import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .bluetooth_audio import bluetooth_output_id, is_bluetooth_output, mac_from_output_id
+from .bluetooth_audio import (
+    bluetooth_output_id,
+    is_bluetooth_output,
+    mac_from_output_id,
+    normalize_mac,
+)
+from .wakeword import WAKE_SENSITIVITIES
 
 log = logging.getLogger("musething.settings")
 
@@ -26,6 +32,7 @@ CHOICES = {
     "mic_gain_db": list(MIC_GAIN_CHOICES),
     "mic_threshold": list(MIC_THRESHOLD_CHOICES),
     "idle_timeout_s": list(IDLE_TIMEOUT_CHOICES),
+    "wake_sensitivity": list(WAKE_SENSITIVITIES),
     "output_volume": list(VOLUME_CHOICES),
 }
 
@@ -45,9 +52,13 @@ class Settings:
     mic_threshold: int = 0  # 0 = open gate, higher = drops quieter frames
     idle_timeout_s: int = 90
     overall_timeout_s: int = 3600
+    wake_word_enabled: bool = False
+    wake_sensitivity: str = "default"
     output_device: str = "auto"  # "auto", "none", "plughw:CARD,DEV", or "bt:MAC"
     volume_bluetooth: int = 70  # 0-100 in steps of 10, saved for Bluetooth speakers
     volume_device: int = 70  # 0-100 in steps of 10, saved for USB/ALSA devices
+    bluetooth_aliases: dict[str, str] = field(default_factory=dict)
+    last_bluetooth_mac: str = ""
     mic_muted: bool = False
     onboarding_complete: bool = False
     onboarding_step: str = "welcome"
@@ -63,7 +74,31 @@ class Settings:
             try:
                 if key == "output_device" or key in CHOICES or key in ("volume_bluetooth", "volume_device"):
                     value = validate_setting(key, value)
-                elif key in ("mic_muted", "onboarding_complete"):
+                elif key == "bluetooth_aliases":
+                    if not isinstance(value, dict):
+                        raise SettingsError("bluetooth_aliases must be an object")
+                    aliases: dict[str, str] = {}
+                    for raw_mac, alias in value.items():
+                        mac = normalize_mac(raw_mac)
+                        if mac is None or not isinstance(alias, str):
+                            raise SettingsError("bluetooth_aliases needs MAC keys and text names")
+                        name = " ".join(alias.split())
+                        if not 1 <= len(name) <= 40:
+                            raise SettingsError("bluetooth alias must be 1 to 40 characters")
+                        aliases[mac] = name
+                    value = aliases
+                elif key == "last_bluetooth_mac":
+                    if not isinstance(value, str):
+                        raise SettingsError("last_bluetooth_mac must be a string")
+                    raw_last = value.strip()
+                    if raw_last:
+                        mac = normalize_mac(raw_last)
+                        if mac is None:
+                            raise SettingsError("last_bluetooth_mac must be a Bluetooth address")
+                        value = mac
+                    else:
+                        value = ""
+                elif key in ("mic_muted", "wake_word_enabled", "onboarding_complete"):
                     if not isinstance(value, bool):
                         raise SettingsError(f"{key} must be true or false")
                 elif key == "onboarding_step":
@@ -112,6 +147,14 @@ def validate_setting(key: str, value: object) -> object:
             raise SettingsError("idle_timeout_s must be an integer")
         if value not in IDLE_TIMEOUT_CHOICES:
             raise SettingsError("idle_timeout_s is not an allowed choice")
+        return value
+    if key == "wake_word_enabled":
+        if not isinstance(value, bool):
+            raise SettingsError("wake_word_enabled must be true or false")
+        return value
+    if key == "wake_sensitivity":
+        if not isinstance(value, str) or value not in WAKE_SENSITIVITIES:
+            raise SettingsError("wake_sensitivity is not an allowed choice")
         return value
     if key == "output_device":
         if not isinstance(value, str):

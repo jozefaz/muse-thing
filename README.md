@@ -49,10 +49,25 @@ resolution.*
   A selected Bluetooth speaker that disconnects shows offline with captions
   fallback; Auto skips it. Scan and Refresh devices sit in the picker.
 - **Bluetooth speaker setup.** Settings → Bluetooth speaker scans, pairs, trusts,
-  connects, and disconnects A2DP speakers over BlueZ/D-Bus. The speaker choice
-  is saved as `bt:AA:BB:CC:DD:EE:FF`; auto prefers a connected Bluetooth speaker,
-  then a USB DAC, then card 0. Connected rows offer Disconnect, and the selected
-  row offers Test.
+  connects, disconnects, and forgets A2DP speakers over BlueZ/D-Bus. The speaker
+  choice is saved as `bt:AA:BB:CC:DD:EE:FF`; auto prefers a connected Bluetooth
+  speaker, then a USB DAC, then card 0. Connected rows offer Disconnect and the
+  selected row offers Test. Scan toggles to Stop scan. Forget asks for a second
+  tap. The last speaker auto-reconnects on boot when output is Auto or that
+  speaker. Paired non-speaker devices show a phone-audio hint. Rename is
+  available through the API until an on-screen text input exists.
+- **Optional wake word.** Settings → Conversation turns on local “Hey Muse”
+  listening. The detector runs on the device and waiting audio stays local; a
+  wake opens a call with up to 1 s of pre-roll. A wake-started call with no
+  speech stops after 5 s; after speech, the quiet-call timeout ends the call.
+  Detection pauses during every call and resumes when the call ends. Wake is
+  off by default. `low`, `default`, and `high` sensitivity are selectable.
+- **Diagnostics and device doctor.** Settings → Hardware & system → Open
+  diagnostics shows daemon, system, build identity, microphone, speaker,
+  Bluetooth, network, Muse, wake word, and input facts. On the device, `musething-doctor` prints
+  checks with pass, warn, fail, or skip status for Python imports, tools,
+  services, kernel options, input devices, ALSA, BlueALSA, wake-word library,
+  state permissions, and API health. `--json` gives machine-readable output.
 - **Hardware controls.** Grabs the `gpio-keys` and `rotary` evdev devices, so
   buttons and wheel work even while Chromium owns the touchscreen. Touch goes to
   Chromium as usual.
@@ -100,16 +115,24 @@ resolution.*
   generated chime audio, offline fallback, and disconnect use fake backends and
   simulator copy. The test chime through `aplay`, real output volume, and BlueZ
   `Disconnect` behavior still need hardware validation.
-- **Hardware prep docs.** Build, flash, and bench steps are in
-  [docs/hardware-validation-runbook.md](docs/hardware-validation-runbook.md).
-  Ranked follow-up tasks are in
-  [docs/muse-thing-followups.md](docs/muse-thing-followups.md). Neither has
-  been run on a real Car Thing yet.
+- **Hardware prep is ready, but not run on device.** The build/flash/validation
+  steps live in
+  [docs/hardware-validation-runbook.md](docs/hardware-validation-runbook.md),
+  the task list lives in
+  [docs/muse-thing-followups.md](docs/muse-thing-followups.md), and
+  `scripts/build-preflight.sh` checks the build host. Real Forget, auto-reconnect,
+  and rename behavior still need BlueZ testing.
 - **Key timing is not hardware-verified.** Key down/up, hold tracking, overlays,
   and wheel/Dial focus are tested on the host and in the simulator. Real evdev
   repeat behavior, long-press comfort, and wheel detent feel are unverified on
   Car Thing hardware.
-- **No wake word yet.** Start and end calls with the dial, Back, or the UI.
+- **Wake word is implemented but not hardware-verified.** The `musegadget`
+  recipe now builds the SDK's pinned native `libmuse_wakeword.so` and installs
+  it to `/usr/lib/musegadget/`; the Yocto build and the detector on Car Thing
+  microphones were not run here. The SDK model was measured on synthetic
+  voices, so expect some false wakes and test sensitivity on the device. Without
+  the library, Settings reports the wake word as unavailable; dial, Back, and
+  the UI still start and end calls.
 - **No on-screen keyboard.** The faceplate has no text inputs. Add the SDK token
   in the web flasher's optional Muse SDK token field, or write it from a shell
   with `musething-setup`.
@@ -129,8 +152,8 @@ resolution.*
   fallback.
 - **Next: hardware checks for Bluetooth audio.** Verify the BlueALSA package and
   A2DP source playback on the Car Thing radio, then verify BLE Muse pairing and
-  classic A2DP work together. After that, wake word is the main missing
-  hands-free feature.
+  classic A2DP work together, and check the optional local wake-word detector
+  on the device microphones.
 
 ## Repository layout
 
@@ -142,17 +165,25 @@ meta-muse-thing/           Yocto layer: distro, musegadget + musething recipes,
                            kernel USB-audio fragment, images, packagegroups, OTA
 kas/musething.yml          kas manifest pinned to yocto-superbird
 scripts/sdk-check.sh       Builds the pinned SDK in a venv; runs contract tests
+scripts/build-preflight.sh Checks build host tools and optional fast checks
+Justfile                   sim, test, flasher-test, sdk-check, check, preflight,
+                           doctor, build, shell, flash helpers
+scripts/check-flashable-zip.mjs  Validate a FlashThing ZIP and token staging step
+scripts/setup-ci-runner.sh Check or install self-hosted release runner tools
 scripts/setup-podman-runner.ps1  Windows: install Podman and start a runner container
 scripts/start-flasher.ps1  Windows: serve flasher on localhost, check device, open browser
 scripts/flash-windows.ps1  Windows: flash an image ZIP with flashthing-cli
 scripts/build-windows.ps1  Windows: build with local Podman or GitHub Actions
 scripts/serve-flasher.mjs  Local static flasher server for docs/
-Justfile                   sim, test, sdk-check, check, build, shell, flash helpers
+scripts/test-release-workflow.py  Stub tests for release workflow logic and inputs
 .github/workflows/pages.yml Publish docs/ to GitHub Pages on branch push and release changes
+.github/workflows/dev-image-release.yml Build images and publish a GitHub Release
+.github/workflows/ci.yml  Host tests, shell syntax, and actionlint checks
 docs/screenshots/          Simulator screenshots at 800×480
 docs/flasher/              Static FlashThing WebUSB flasher page for GitHub Pages
 docs/hardware-validation-runbook.md  Build, flash, device checks, evidence table
 docs/muse-thing-followups.md         Ranked task tracker and prep status
+docs/release-pipeline-spec.md        Release pipeline follow-up spec and status
 docs/carthing-ecosystem.md Existing Car Thing code, hardware fit, SDK build chain
 docs/muse-thing-experience-spec.md   Complete end-to-end experience spec (Round 1, target)
 docs/muse-thing-charm-brainstorm.md  Round 2 Muse charm and gadget opportunity brainstorm
@@ -161,7 +192,8 @@ docs/muse-thing-charm-brainstorm.md  Round 2 Muse charm and gadget opportunity b
 ## Try it on a computer (simulator)
 
 Requires Python 3.10+ and Node only for the JS syntax check and flasher ZIP
-tests. No pip packages.
+tests. The default host suite uses no pip packages. The optional release
+workflow checks need PyYAML; CI installs it.
 
 ```bash
 python3 -m musething --sim --host 0.0.0.0 --port 3000
@@ -361,6 +393,7 @@ build host: Docker or Podman, `kas` (with `kas-container`), `just` (optional),
 and `flashthing-cli` for flashing.
 
 ```bash
+scripts/build-preflight.sh --checks   # check host tools and fast tests
 just build                # kas-container build kas/musething.yml
 # or directly:
 kas-container build kas/musething.yml
@@ -371,6 +404,20 @@ kas-container build kas/musething.yml
 Run these from the repository root in Windows PowerShell 5.1 or newer. They
 are new and were checked with PowerShell 7 mocks in this workspace, not on a
 real Windows laptop with a Car Thing.
+
+For a scripted flasher check, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\test-browser-flasher.ps1
+```
+
+It finds or downloads the latest dev ZIP and release manifest, starts the local
+flasher, opens Chrome or Edge, checks the latest-release card, checksum block,
+and token field, then flashes and checks the token import over SSH after first
+boot. You still paste the token, enter maskrom mode, and choose the device in
+the browser USB dialogs. Add `-ZipPath <zip>` for a local ZIP,
+`-LatestManifest <path>` to skip the GitHub lookup, `-TokenFile <path>` to skip
+the hidden token prompt, or `-ChecksOnly` to stop before flashing.
 
 1. **Serve the web flasher and open it.** Plug in the Car Thing in maskrom
    mode (hold presets 1 and 4 while plugging in USB) and run:
@@ -412,6 +459,78 @@ real Windows laptop with a Car Thing.
    checks its SHA-256, waits up to 60 seconds for maskrom mode, and runs
    `flashthing-cli`. Use `-InstallCli` to run `cargo install flashthing-cli`,
    or `-DryRun` to print the command without flashing.
+
+### Get a flashable image from GitHub Releases (no local build)
+
+The workflow `.github/workflows/dev-image-release.yml` builds selected images
+and attaches them to a GitHub Release. By default it builds only
+`musething-dev-image`. A manual run can also choose `prod`, or `all` to build
+both first-flash ZIPs plus all four OTA `.swu` files. Download a ZIP from
+[Releases](https://github.com/jozefaz/muse-thing/releases) and select it in the
+browser flasher.
+
+Run it from **Actions → Build images and publish release → Run workflow** and
+enter a release tag such as `dev-image-2027-01-15`, or push a tag that starts
+with `dev-image-`. Inputs: **release set** (`dev`, `prod`, or `all`),
+**prerelease** (on by default), **dry run** (build and validate, skip
+publish), **clean build** (delete `build/` before building), and optional
+**hardware verification** plus an HTTPS evidence URL. Tag pushes build `dev`
+only. A re-run with the same tag on the same commit replaces the release files;
+a tag that points to a different commit is rejected, so use a new tag.
+
+The workflow has two jobs. The build job checks each ZIP with `unzip -t` and
+`scripts/check-flashable-zip.mjs` (flash metadata plus a token-block staging
+test with a dummy token), rejects OTA files that are missing, and uploads the
+release files as an artifact. The short publish job can be re-run alone from
+**Re-run failed jobs**. It rechecks every `.sha256`, rejects a tag on another
+commit (and stops when GitHub tag lookup fails), removes stale release assets
+on an update, writes a manifest per image and release notes with changes since
+the previous release, attests the release files with a GitHub artifact
+attestation, and creates or updates the Release. Files include the ZIPs, OTA
+`.swu` files, `.sha256` files, and `musething-{dev,prod}-image-manifest.json`.
+Release notes include the `gh attestation verify <file> --repo <owner>/<repo>`
+command. The build job writes the build tag, commit, and run link into
+`/etc/musething-build.json`; Settings and Diagnostics show it.
+
+Runner limits: the default `ubuntu-latest` runner has 4 vCPU, 16 GB RAM,
+14 GB SSD, and a 6-hour job limit. A clean build needs about 50 GiB of free
+disk and 16 GB of RAM, and it can take hours. The workflow frees unused
+preinstalled tools, stops early if free disk is below 50 GiB, and sets a
+12-hour timeout, but the default runner can still run out of disk or time. To
+use a larger Linux hosted runner (GitHub Team or Enterprise Cloud) or a
+self-hosted Linux runner, set the repository variable `MUSETHING_BUILD_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) to its runner label.
+A self-hosted runner needs Docker or Podman, `curl`, `gh`, Node.js 20 or
+newer, `unzip`, `git`, `python3`, and at least 50 GiB of free disk; run
+`scripts/setup-ci-runner.sh --install` with sudo to install missing apt
+packages and Node.js 22 when needed, then check the host. The workflow also
+checks Node.js and the container engine before it starts the build.
+
+On a Windows 11 laptop with WSL 2, run
+`powershell -ExecutionPolicy Bypass -File .\scripts\setup-podman-runner.ps1`.
+The script checks for Podman. If Podman is missing, it starts installation with
+`winget` or the official installer. It then creates a Podman machine when
+needed and runs a persistent GitHub Actions runner container named
+`musething-github-runner` with the label `musething-yocto`. The script asks for
+a GitHub runner registration token from
+`Settings → Actions → Runners → New self-hosted runner`; use `-Recreate` to
+replace the container, or `-Pat`/`GITHUB_PAT` to create a short-lived token.
+Use `-MemoryMb 16384` when the laptop has enough RAM for a clean Yocto build.
+The script uses the community `myoung34/github-runner` image. The runner
+container does not expose the host Podman socket to jobs; jobs that launch
+nested containers, such as the kas image build, need a runner image and
+container-engine access configured for that purpose. Optional repository variables `MUSETHING_SSTATE_DIR` and
+`MUSETHING_DL_DIR` point BitBake at shared cache directories. See the
+[runbook Section 1.2](docs/hardware-validation-runbook.md#12-build-and-publish-the-dev-image-with-github-actions)
+for the runner table. This workflow has not run in this workspace; it builds
+the same images as a local build, and they are still not verified on hardware.
+`hardware_verified` stays false unless a maintainer supplies an HTTPS link to
+validation evidence.
+
+For the full bench checklist, evidence table, flash recovery, Bluetooth/USB
+checks, and stop conditions, use
+[docs/hardware-validation-runbook.md](docs/hardware-validation-runbook.md).
+Run `musething-doctor --json` on the device after first boot.
 
 `kas/musething.yml` pins `yocto-superbird` to
 `6c72b0afe0c461f5e14b6256d949737f32d74055` and layers `meta-muse-thing` from
@@ -475,6 +594,7 @@ page locally:
 
 ```bash
 node scripts/serve-flasher.mjs
+# or: just flasher-serve
 # open http://localhost:8000/flasher/
 ```
 
@@ -494,13 +614,16 @@ images; change it if you expose the device).
   mDNS and USB gadget names, kiosk URL `http://127.0.0.1:8787/`.
 - `recipes-extended/musegadget/musegadget_0.1.0.bb`: official Python SDK built
   with `python_setuptools_build_meta`, with BlueZ, D-Bus, cryptography, and
-  websockets runtime dependencies.
+  websockets runtime dependencies. It also builds the native Hey Muse detector
+  from the pinned SDK's `linux/wakeword/build.sh` and installs
+  `libmuse_wakeword.so` to `/usr/lib/musegadget/`. This recipe change is not
+  build-tested in this workspace.
 - `recipes-extended/musething/musething_0.1.0.bb`: builds from this working tree
   (`externalsrc`), installs Python files to `/usr/lib/musething/musething`, the
-  faceplate to `/usr/share/musething/web`, helpers to `/usr/bin`, the
-  `musethingd.service` and `musething-import-token.service` units, the Chromium
-  kiosk drop-in, and the USB Ethernet network file. Runtime dependencies
-  include `bluealsa`, `python3-dbus`, and
+  faceplate to `/usr/share/musething/web`, helpers to `/usr/bin` (including
+  `musething-doctor`), the `musethingd.service` and
+  `musething-import-token.service` units, the Chromium kiosk drop-in, and the
+  USB Ethernet network file. Runtime dependencies include `bluealsa`, `python3-dbus`, and
   `python3-pygobject` for Bluetooth speaker control. The service starts after
   and wants `bluealsa.service`; `packagegroup-musething-core` includes
   `bluealsa`.
@@ -524,7 +647,8 @@ python3 -m musething serve                 # device defaults: 127.0.0.1:8787, /v
 
 Flags: `--sim`, `--host`, `--port`, `--state-dir`, `--no-probes`,
 `--log-level`. Environment: `MUSETHING_HOST`, `MUSETHING_PORT`,
-`MUSETHING_STATE_DIR`, `MUSETHING_LOG_LEVEL`, `MUSEGADGET_STATE_DIR`.
+`MUSETHING_STATE_DIR`, `MUSETHING_LOG_LEVEL`, `MUSEGADGET_STATE_DIR`, and
+`MUSETHING_URL` for `musething-doctor` API health checks.
 
 The web faceplate and API bind to loopback on the device. To inspect from a
 host, tunnel port 8787 over SSH.
@@ -535,7 +659,7 @@ host, tunnel port 8787 over SSH.
 | `GET /api/health` | `{ok, service, version, mode, active}` |
 | `GET /api/state` | Full snapshot: Muse, pairing, Bluetooth, audio, network, system, settings, transcript |
 | `GET /api/events` | SSE stream: initial `state`, then `state`, `meter`, `toast`, `input` events |
-| `POST /api/action` | `toggle_call`, `start_call`, `end_call`, `toggle_mute`, `set_mute`, `set_tab`, `set_setting`, `start_pairing`, `scan_bluetooth`, `connect_bluetooth` (`mac`), `refresh`, `open_overlay` (`overlay`), `close_overlay`, `set_focus` (`id`), `setup_start` (optional `step`), `setup_next`, `setup_prev`, `setup_skip`, `setup_finish`, `disconnect_bluetooth` (`mac`), `test_speaker`, `refresh_devices` |
+| `POST /api/action` | `toggle_call`, `start_call`, `end_call`, `toggle_mute`, `set_mute`, `set_tab`, `set_setting`, `start_pairing`, `scan_bluetooth`, `connect_bluetooth` (`mac`), `refresh`, `open_overlay` (`overlay`), `close_overlay`, `set_focus` (`id`), `setup_start` (optional `step`), `setup_next`, `setup_prev`, `setup_skip`, `setup_finish`, `disconnect_bluetooth` (`mac`), `test_speaker`, `refresh_devices`, `stop_bluetooth_scan`, `forget_bluetooth` (`mac`), `rename_bluetooth` (`mac`, `name`) |
 | `POST /api/input` | Simulator only (403 in device mode): `key` (preset/select/back/mute) or `wheel` |
 
 Settings keys and choices: `mic_gain_db` (0, 6, 12, 18), `mic_threshold`
@@ -545,13 +669,17 @@ Settings keys and choices: `mic_gain_db` (0, 6, 12, 18), `mic_threshold`
 `output_volume` (sets the active route's saved volume; rejected when captions
 only or offline). Onboarding state is persisted as `onboarding_complete`,
 `onboarding_step`, and `onboarding_skipped`; these are managed by wizard
-actions and rejected by `set_setting`. Bluetooth ids are normalized to
-uppercase. Unknown keys and malformed values are rejected. State includes
+actions and rejected by `set_setting`. Bluetooth extras are saved as
+`bluetooth_aliases` (MAC to 1–40 character name) and `last_bluetooth_mac`;
+`rename_bluetooth` manages the alias, and an empty `name` clears it. Bluetooth
+ids are normalized to uppercase. Unknown keys and malformed values are rejected.
+State includes
 `onboarding` (`complete`,
 `step`, `step_index`, `steps`, `total_steps`, `skipped_steps`, `active`) and
-`ui` (`overlay`, `focus`, `stack`). Useful state fields: `bluetooth` (`available`, `problem`,
-`scanning`, `busy`, `action`, `pending_mac`, `devices`, `error`,
-`last_message`), and `audio.output` (`selected`, `resolved`, `kind`, `label`,
+`ui` (`overlay`, `focus`, `stack`; overlays include `diagnostics`). Useful
+state fields: `bluetooth` (`available`, `problem`,
+`scanning`, `busy`, `action`, `pending_mac`, `devices`, `other_paired`,
+`error`, `last_message`), and `audio.output` (`selected`, `resolved`, `kind`, `label`,
 `error`, `text_only`, `connected`, `devices`, `offline`, `offline_kind`,
 `volume_class`, `volume`, `volumes`, `test`). A Bluetooth output that is
 selected but disconnected reports `kind: "bluetooth"`, `connected: false`,
@@ -572,6 +700,9 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q musething tests
 node --check web/app.js
 node --test tests/flasher-zip.test.mjs tests/flasher-core.test.mjs tests/flasher-server.test.mjs
+python3 scripts/test-release-workflow.py   # needs PyYAML and node; runs in CI
+# Windows PowerShell script tests run when PowerShell 7 (pwsh) is on PATH:
+python3 -m unittest tests.test_windows_scripts -v
 just sdk-check     # optional: build the pinned SDK in a venv, run contract tests
 ```
 
@@ -583,11 +714,12 @@ The default host suite uses only the Python standard library. It covers:
   simulated mic frames/mute/stop, ALSA and Bluetooth output resolution and auto
   priority, BlueALSA PCM construction, captions-only fallback);
 - Bluetooth helpers and controller against a fake BlueZ backend: MAC/id
-  normalization, A2DP device filtering and sorting, refresh, scan, pair/trust/
-  connect order, already-connected speakers, timeouts, busy guards, unavailable
-  errors, and simulator behavior;
+  normalization, A2DP device filtering and sorting, paired non-audio count,
+  refresh, scan, stop scan, pair/trust/connect/forget order, already-connected
+  speakers, timeouts, busy guards, unavailable errors, and simulator behavior;
 - settings validation and atomic persistence (including canonical `bt:MAC`
-  output ids), evdev event decoding, default route and memory parsing;
+  output ids), evdev event decoding, default route and memory parsing, and
+  build-info parsing (valid, missing, invalid, and ignored extra fields);
 - call lifecycle, streaming transcript, interrupted bubbles, idle/idempotent
   end, mute persistence, settings updates, presets/back/wheel, output failure
   warnings, backend errors, unpaired preflight, Bluetooth routing/fallback,
@@ -598,7 +730,10 @@ The default host suite uses only the Python standard library. It covers:
 - output volume validation and per-route memory, generated test tone length and
   volume scaling, Bluetooth disconnect state/errors/busy guards, offline
   Bluetooth and unplugged USB states, speaker test success/failure/captions/call
-  guards, and chime stop before a call starts;
+  guards, chime stop before a call starts, scan stop, forget, aliases,
+  last-speaker auto-reconnect rules, and the paired phone-audio hint;
+- doctor parsing, check statuses, JSON output, CLI exit codes, and diagnostics
+  overlay default focus;
 - avatar caption state: state prompts, mute notice, live streaming, interrupted
   reply, error caption, persistence after a call, and reset for a new call;
 - HTTP static serving, actions and validation (including Bluetooth scan/connect/
@@ -619,6 +754,13 @@ release manifest validation. `tests/flasher-server.test.mjs` covers the local
 flasher server: MIME types including `application/wasm`, redirects, HEAD and
 405 responses, path traversal and symlink escape blocking, and directory
 indexes.
+
+`tests/test_windows_scripts.py` parses the PowerShell scripts and runs the
+Windows launcher, flash, and build flows against mock `podman`, `gh`,
+`flashthing-cli`, and Node executables, plus mocked GitHub Releases API and
+download responses for the no-`gh` fallback. It needs PowerShell 7 (`pwsh`) on
+a POSIX host and is skipped otherwise. It does not test Windows PowerShell 5.1,
+a real Podman machine, GitHub API calls, or a real Car Thing.
 
 `tests/test_sdk_contract.py` adds contract tests that run only when
 `musegadget` is importable; without the SDK they are skipped. With the SDK they
@@ -646,8 +788,12 @@ syntax-checked and the controller tests use a fake backend.
   microphones or backend errors end the call with a clear message in Chat.
   Pairing preflight blocks calls when no valid pairing exists, and Bluetooth
   scan/connect is blocked during calls and open Muse pairing windows.
-- **No wake word:** the SDK's native wake-word library is not built in this
-  image. That is the main missing feature for a hands-free Muse gadget.
+- **Wake word:** `musething/wakeword.py` lazily wraps the SDK's
+  `WakeWordDetector` and `WakeWordInput`. The daemon listens while idle, hands
+  the admitted pre-roll source to `RealMuseBackend`, and passes
+  `speech_timeout=5` with `speech_after_bytes=preroll_bytes` so a false wake
+  ends as `no_speech`. `wake_word_enabled` is off by default. The native
+  library and real microphone accuracy still need device validation.
 - **Pairing window:** the UI closes its window after 300 s; rerun from Settings
   if it expires.
 - **First-build risks:** the Yocto metadata has not been compiled with bitbake.

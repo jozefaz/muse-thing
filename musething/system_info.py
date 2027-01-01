@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
 import logging
+import os
 import platform
 import socket
 import struct
@@ -14,6 +16,38 @@ from pathlib import Path
 log = logging.getLogger("musething.system")
 
 SIOCGIFADDR = 0x8915
+DEFAULT_BUILD_INFO_PATH = Path("/etc/musething-build.json")
+BUILD_INFO_FIELDS = (
+    "source",
+    "tag",
+    "commit",
+    "ref",
+    "release_set",
+    "built_at",
+    "workflow_run_url",
+)
+
+
+def read_build_info(path: Path | str | None = None) -> dict:
+    """Read the non-secret build identity installed in the image."""
+    if path is None:
+        path = Path(os.environ.get("MUSETHING_BUILD_INFO", str(DEFAULT_BUILD_INFO_PATH)))
+    else:
+        path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    info: dict = {}
+    if isinstance(data.get("schema"), int) and not isinstance(data.get("schema"), bool):
+        info["schema"] = data["schema"]
+    for field in BUILD_INFO_FIELDS:
+        value = data.get(field)
+        if isinstance(value, str) and value.strip():
+            info[field] = value.strip()[:500]
+    return info
 
 
 def read_meminfo(text: str | None = None) -> dict:
@@ -93,6 +127,7 @@ def read_system() -> dict:
         "uptime_s": _read_uptime(),
         "kernel": platform.release(),
         "python": platform.python_version(),
+        "build": read_build_info(),
     }
 
 

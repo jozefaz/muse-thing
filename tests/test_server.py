@@ -452,6 +452,64 @@ class ServerTestCase(unittest.IsolatedAsyncioTestCase):
         status, data = await self.post_json(port, "/api/action", {"action": "refresh"})
         self.assertEqual((status, data["ok"]), (200, True))
 
+    async def test_bluetooth_extras_over_http(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, connected=True)])
+        fake.other_paired = 1
+        daemon, port = await self.start_server(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        daemon._devices = []
+        fake.on_forgotten = daemon._bluetooth_forgotten
+        fake.on_connected = daemon._bluetooth_connected
+
+        state = await self.get_json(port, "/api/state")
+        self.assertEqual(state["bluetooth"]["other_paired"], 1)
+
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "rename_bluetooth", "mac": mac.lower(), "name": "  Desk Speaker ",
+        })
+        self.assertEqual((status, data), (200, {"ok": True, "name": "Desk Speaker"}))
+        state = await self.get_json(port, "/api/state")
+        self.assertEqual(state["bluetooth"]["devices"][0]["name"], "Desk Speaker")
+        self.assertEqual(state["settings"]["bluetooth_aliases"], {mac: "Desk Speaker"})
+
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "rename_bluetooth", "mac": mac, "name": "   ",
+        })
+        self.assertEqual((status, data), (200, {"ok": True, "name": ""}))
+        state = await self.get_json(port, "/api/state")
+        self.assertEqual(state["settings"]["bluetooth_aliases"], {})
+
+        for bad in ({"action": "rename_bluetooth", "mac": "bad", "name": "X"},
+                    {"action": "rename_bluetooth", "mac": mac},
+                    {"action": "rename_bluetooth", "mac": mac, "name": 5},
+                    {"action": "forget_bluetooth", "mac": "bad"}):
+            with self.subTest(bad=bad):
+                status, data = await self.post_json(port, "/api/action", bad)
+                self.assertEqual(status, 400)
+                self.assertFalse(data["ok"])
+
+        status, data = await self.post_json(port, "/api/action", {"action": "stop_bluetooth_scan"})
+        self.assertEqual((status, data["ok"]), (200, True))
+        self.assertEqual(fake.stop_scans, 1)
+
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "forget_bluetooth", "mac": mac.lower(),
+        })
+        self.assertEqual((status, data["ok"]), (200, True))
+        self.assertEqual(fake.forget_calls, [mac])
+        state = await self.get_json(port, "/api/state")
+        self.assertEqual(state["bluetooth"]["devices"], [])
+        self.assertEqual(state["settings"]["output_device"], "auto")
+
+        status, data = await self.post_json(port, "/api/action", {
+            "action": "open_overlay", "overlay": "diagnostics",
+        })
+        self.assertEqual((status, data["ok"]), (200, True))
+        state = await self.get_json(port, "/api/state")
+        self.assertEqual((state["ui"]["overlay"], state["ui"]["focus"]), ("diagnostics", "diag-close"))
+
     async def test_simulated_input_and_presets(self):
         daemon, port = await self.start_server()
         status, data = await self.post_json(port, "/api/input", {"type": "key", "name": "preset", "value": 2})

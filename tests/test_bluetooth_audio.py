@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from musething.bluetooth_audio import (  # noqa: E402
     A2DP_SINK_UUID,
+    BlueZBackend,
     BluetoothAudioController,
     BluetoothAudioError,
     BluetoothUnavailable,
@@ -23,6 +24,7 @@ from musething.bluetooth_audio import (  # noqa: E402
     is_bluetooth_output,
     mac_from_output_id,
     normalize_mac,
+    paired_non_audio_count,
 )
 
 MAC = "AA:BB:CC:DD:EE:FF"
@@ -73,9 +75,12 @@ class FakeBackend:
         self.disconnect_macs: list[str] = []
         self.disconnect_error: Exception | None = None
         self.disconnect_ignored = False
+        self.forget_macs: list[str] = []
+        self.forget_error: Exception | None = None
         self.connect_gate: threading.Event | None = None
         self.connect_entered = threading.Event()
         self.stopped_discovery = False
+        self.stop_discovery_calls = 0
         self._lock = threading.Lock()
 
     def _find(self, mac):
@@ -102,6 +107,7 @@ class FakeBackend:
         with self._lock:
             self.calls.append("stop_discovery")
             self.stopped_discovery = True
+            self.stop_discovery_calls += 1
 
     def pair(self, mac):
         with self._lock:
@@ -143,6 +149,13 @@ class FakeBackend:
             device = self._find(mac)
             if device is not None and not self.disconnect_ignored:
                 device["connected"] = False
+
+    def forget(self, mac):
+        with self._lock:
+            self.forget_macs.append(mac)
+            if self.forget_error is not None:
+                raise self.forget_error
+            self.devices = [device for device in self.devices if device["mac"] != mac]
 
 
 async def wait_until(predicate, timeout=2.0):
@@ -228,6 +241,99 @@ class HelperTests(unittest.TestCase):
         headphones = audio_output_devices([raw_device(icon="audio-headphones", uuids=(), class_value=0)])
         self.assertEqual(len(headphones), 1)
         self.assertEqual(headphones[0]["mac"], MAC)
+        phone = raw_device(MAC2, name="Phone", paired=True, uuids=(), class_value=0x5A020C, icon="phone")
+        self.assertEqual(paired_non_audio_count([*devices, phone]), 1)
+        self.assertEqual(paired_non_audio_count([phone]), 1)
+        self.assertEqual(paired_non_audio_count(devices), 0)
+
+
+class BlueZForgetTests(unittest.TestCase):
+    def make_backend(self, objects, remove_device=None):
+        calls = []
+
+        class FakeAdapter:
+            def RemoveDevice(self, path, timeout=None):
+                calls.append((path, timeout))
+                if remove_device is not None:
+                    remove_device()
+
+        class FakeDbus:
+            @staticmethod
+            def ObjectPath(path):
+                return ("object-path", path)
+
+        class FakeBus:
+            def get_object(self, service, path):
+                calls.append((service, path))
+                return object()
+
+        backend = object.__new__(BlueZBackend)
+        backend._managed_objects = lambda: objects
+        backend._dbus = FakeDbus()
+        backend._bus = FakeBus()
+        backend._dbus.Interface = lambda obj, iface: FakeAdapter()
+        return backend, calls
+
+    def test_forget_calls_adapter_remove_device(self):
+        path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+        objects = {
+            "/org/bluez/hci0": {BlueZBackend.ADAPTER_IFACE: {"Powered": True}},
+            path: {BlueZBackend.DEVICE_IFACE: {"Address": MAC}},
+        }
+        backend, calls = self.make_backend(objects)
+        backend.forget(MAC.lower())
+        self.assertTrue(any(call[0] == "org.bluez" and call[1] == "/org/bluez/hci0" for call in calls))
+        self.assertIn((("object-path", path), 10), calls)
+
+    def test_forget_missing_device_is_success(self):
+        objects = {
+            "/org/bluez/hci0": {BlueZBackend.ADAPTER_IFACE: {"Powered": True}},
+        }
+        backend, calls = self.make_backend(objects)
+        backend.forget(MAC)
+        self.assertEqual(calls, [])
+
+    def test_forget_errors_are_wrapped_and_service_errors_are_unavailable(self):
+        path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+        objects = {
+            "/org/bluez/hci0": {BlueZBackend.ADAPTER_IFACE: {"Powered": True}},
+            path: {BlueZBackend.DEVICE_IFACE: {"Address": MAC}},
+        }
+
+        class FakeError(Exception):
+            def __init__(self, name):
+                super().__init__(name)
+                self.name = name
+
+            def get_dbus_name(self):
+                return self.name
+
+        backend, _calls = self.make_backend(
+            objects,
+            remove_device=lambda: (_ for _ in ()).throw(
+                FakeError("org.freedesktop.DBus.Error.ServiceUnknown")
+            ),
+        )
+        with self.assertRaises(BluetoothUnavailable):
+            backend.forget(MAC)
+
+        backend, _calls = self.make_backend(
+            objects,
+            remove_device=lambda: (_ for _ in ()).throw(FakeError("org.bluez.Error.Failed")),
+        )
+        with self.assertRaises(BluetoothAudioError) as caught:
+            backend.forget(MAC)
+        self.assertIn("forget the speaker", str(caught.exception))
+
+        backend, _calls = self.make_backend(
+            objects,
+            remove_device=lambda: (_ for _ in ()).throw(FakeError("org.bluez.Error.DoesNotExist")),
+        )
+        backend.forget(MAC)
+
+        backend, _calls = self.make_backend(objects)
+        with self.assertRaises(BluetoothAudioError):
+            backend.forget("bad")
 
 
 class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
@@ -235,6 +341,7 @@ class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
         self.changes = []
         self.connected = []
         self.disconnected = []
+        self.forgotten = []
         controller = BluetoothAudioController(
             asyncio.get_running_loop(),
             lambda: self.changes.append(1),
@@ -242,6 +349,7 @@ class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
             backend=backend,
             on_connected=lambda mac, name: self.connected.append((mac, name)),
             on_disconnected=lambda mac, name: self.disconnected.append((mac, name)),
+            on_forgotten=lambda mac, name: self.forgotten.append((mac, name)),
             scan_seconds=0.01,
             connect_timeout_s=0.2,
             connect_poll_s=0.005,
@@ -277,8 +385,23 @@ class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(snapshot["available"])
         self.assertIsNone(snapshot["problem"])
         self.assertEqual([d["mac"] for d in snapshot["devices"]], [MAC])
+        self.assertEqual(snapshot["other_paired"], 0)
         self.assertTrue(self.changes)
         self.assertEqual(backend.calls.count("list_devices"), 1)
+
+    async def test_refresh_counts_paired_non_audio_devices(self):
+        backend = FakeBackend([
+            raw_device(MAC, name="Speaker", paired=True),
+            raw_device(MAC2, name="Phone", paired=True, uuids=(), class_value=0x5A020C, icon="phone"),
+            raw_device("22:22:22:22:22:22", name="Unpaired Phone", paired=False, uuids=(), class_value=0x5A020C, icon="phone"),
+        ])
+        controller = self.make_controller(backend)
+        self.assertTrue(controller.refresh())
+        await wait_until(lambda: controller.snapshot()["available"])
+        snapshot = controller.snapshot()
+        self.assertEqual(snapshot["other_paired"], 1)
+        self.assertEqual([d["mac"] for d in snapshot["devices"]], [MAC])
+        self.assertEqual(snapshot["devices"][0]["id"], "bt:" + MAC)
 
     async def test_refresh_unavailable_reports_problem(self):
         backend = FakeBackend()
@@ -317,6 +440,52 @@ class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("start_discovery", backend.calls)
         self.assertIn("stop_discovery", backend.calls)
         self.assertTrue(backend.stopped_discovery)
+
+    async def test_stop_scan_cancels_promptly_and_refreshes(self):
+        backend = FakeBackend(
+            discovered=[raw_device(MAC, name="Kitchen Speaker", paired=False)],
+        )
+        controller = self.make_controller(backend)
+        controller.scan_seconds = 5.0
+        self.assertEqual(controller.stop_scan()[0], False)
+        self.assertIn("No Bluetooth scan", controller.stop_scan()[1])
+        self.assertTrue(controller.start_scan()[0])
+        await wait_until(lambda: "start_discovery" in backend.calls)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        ok, message = controller.stop_scan()
+        self.assertEqual((ok, message), (True, None))
+        self.assertIn("Stopping", controller.snapshot()["last_message"])
+        self.assertEqual(controller.stop_scan()[0], False)
+        await wait_until(lambda: not controller.is_busy(), timeout=1.0)
+        elapsed = loop.time() - started
+        self.assertLess(elapsed, 1.0)
+        snapshot = controller.snapshot()
+        self.assertFalse(snapshot["scanning"])
+        self.assertTrue(snapshot["available"])
+        self.assertIsNone(snapshot["error"])
+        self.assertEqual([d["mac"] for d in snapshot["devices"]], [MAC])
+        self.assertEqual(snapshot["last_message"], "Scan stopped. Found 1 Bluetooth speaker.")
+        self.assertTrue(backend.stopped_discovery)
+        self.assertEqual(backend.stop_discovery_calls, 1)
+        self.assertEqual(backend.calls.count("list_devices"), 1)
+
+    async def test_stop_scan_with_no_results_and_sim(self):
+        controller = self.make_controller(sim=True)
+        ok, message = controller.stop_scan()
+        self.assertFalse(ok)
+        self.assertIn("simulated", message)
+        backend = FakeBackend(discovered=[])
+        controller = self.make_controller(backend)
+        controller.scan_seconds = 5.0
+        self.assertTrue(controller.start_scan()[0])
+        await wait_until(lambda: "start_discovery" in backend.calls)
+        self.assertEqual(controller.stop_scan()[0], True)
+        await wait_until(lambda: not controller.is_busy(), timeout=1.0)
+        self.assertEqual(
+            controller.snapshot()["last_message"],
+            "Scan stopped. No Bluetooth speakers found yet.",
+        )
 
     async def test_scan_empty_and_scan_error(self):
         backend = FakeBackend(discovered=[])
@@ -490,6 +659,72 @@ class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(snapshot["available"])
         self.assertIn("not running", snapshot["problem"])
         self.assertIn("not running", snapshot["error"])
+
+    async def test_forget_removes_device_and_callback(self):
+        backend = FakeBackend([raw_device(MAC, name="Kitchen", paired=True, trusted=True, connected=True)])
+        controller = self.make_controller(backend)
+        controller.refresh()
+        await wait_until(lambda: controller.snapshot()["available"])
+        ok, message = controller.forget(MAC.lower())
+        self.assertEqual((ok, message), (True, None))
+        busy = controller.snapshot()
+        self.assertTrue(busy["busy"])
+        self.assertEqual((busy["action"], busy["pending_mac"]), ("forget", MAC))
+        self.assertTrue(controller.is_connecting())
+        self.assertFalse(controller.connect(MAC)[0])
+        self.assertFalse(controller.disconnect(MAC)[0])
+        await wait_until(lambda: not controller.is_busy())
+        snapshot = controller.snapshot()
+        self.assertTrue(snapshot["available"])
+        self.assertIsNone(snapshot["error"])
+        self.assertEqual(snapshot["devices"], [])
+        self.assertIn("Forgot Kitchen", snapshot["last_message"])
+        self.assertEqual(self.forgotten, [(MAC, "Kitchen")])
+        self.assertEqual(backend.forget_macs, [MAC])
+        self.assertFalse(controller.is_connecting())
+
+        # Forgetting again reports a clear missing-device error.
+        self.assertTrue(controller.forget(MAC)[0])
+        await wait_until(lambda: not controller.is_busy())
+        snapshot = controller.snapshot()
+        self.assertIn("no longer in the Bluetooth list", snapshot["error"])
+        self.assertIn("Refresh devices", snapshot["error"])
+        self.assertEqual(self.forgotten, [(MAC, "Kitchen")])
+
+    async def test_forget_busy_sim_error_and_unavailable(self):
+        controller = self.make_controller(sim=True)
+        ok, message = controller.forget(MAC)
+        self.assertFalse(ok)
+        self.assertIn("simulated", message)
+        self.assertFalse(controller.forget("bad")[0])
+
+        backend = FakeBackend([raw_device(MAC, name="Stubborn", paired=True, trusted=True)])
+        controller = self.make_controller(backend)
+        backend.forget_error = BluetoothAudioError("Could not forget.")
+        self.assertTrue(controller.forget(MAC)[0])
+        await wait_until(lambda: not controller.is_busy())
+        snapshot = controller.snapshot()
+        self.assertEqual(snapshot["error"], "Could not forget.")
+        self.assertEqual([d["mac"] for d in snapshot["devices"]], [MAC])
+        self.assertEqual(self.forgotten, [])
+
+        backend.forget_error = None
+        controller.scan_seconds = 5.0
+        self.assertTrue(controller.start_scan()[0])
+        ok, message = controller.forget(MAC)
+        self.assertFalse(ok)
+        self.assertIn("busy", message)
+        self.assertEqual(controller.stop_scan()[0], True)
+        await wait_until(lambda: not controller.is_busy(), timeout=1.0)
+
+        backend.list_error = BluetoothUnavailable("Bluetooth service is not running.")
+        self.assertTrue(controller.forget(MAC)[0])
+        await wait_until(lambda: not controller.is_busy())
+        snapshot = controller.snapshot()
+        self.assertFalse(snapshot["available"])
+        self.assertIn("not running", snapshot["problem"])
+        self.assertIn("not running", snapshot["error"])
+        self.assertEqual(self.forgotten, [])
 
     async def test_pair_failure_and_trust_failure_stop_before_connect(self):
         backend = FakeBackend([raw_device(MAC, name="Stubborn", paired=False, trusted=False)])

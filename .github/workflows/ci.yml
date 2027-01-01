@@ -1,0 +1,66 @@
+name: CI checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Host checks and workflow lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Python compile and tests
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q musething tests
+          python3 -m unittest discover -s tests
+
+      - name: JavaScript syntax and flasher tests
+        run: |
+          set -euo pipefail
+          node --check web/app.js
+          node --check docs/flasher/flasher-core.js
+          node --check docs/flasher/flasher.js
+          node --check scripts/serve-flasher.mjs
+          node --test tests/flasher-zip.test.mjs tests/flasher-core.test.mjs tests/flasher-server.test.mjs
+
+      - name: Shell syntax
+        run: |
+          set -euo pipefail
+          for file in scripts/*.sh; do
+            if head -n 1 "$file" | grep -q bash; then
+              bash -n "$file"
+            else
+              sh -n "$file"
+            fi
+          done
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Lint workflows
+        run: actionlint -color
+
+      - name: Install PyYAML
+        run: python3 -m pip install pyyaml==6.0.2
+
+      - name: Release workflow regression checks
+        run: python3 scripts/test-release-workflow.py

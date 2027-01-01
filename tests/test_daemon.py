@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from musething.audio import SimMic  # noqa: E402
 from musething.daemon import MuseThingDaemon  # noqa: E402
-from musething.settings import SettingsStore  # noqa: E402
+from musething.settings import SettingsError, SettingsStore  # noqa: E402
+from musething.wakeword import WakeWordSetupError  # noqa: E402
 from musething.voice import (  # noqa: E402
     AudioChunk,
     PlaybackFlushed,
@@ -47,6 +48,93 @@ class FailingBackend:
         raise VoiceError("Pairing required.", "not_paired")
 
 
+class FakeWakeDetector:
+    def __init__(self, sensitivity):
+        self.sensitivity = sensitivity
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class FakeWakeListener:
+    def __init__(self, harness, source, detector):
+        self.harness = harness
+        self.source = source
+        self.detector = detector
+        self.preroll_bytes = 48000
+        self.backlog_bytes = 0
+        self.closed = False
+        self._wake = asyncio.Event()
+
+    async def wait(self):
+        await self._wake.wait()
+        return True
+
+    def trigger(self):
+        self._wake.set()
+
+    async def aclose(self):
+        self.closed = True
+        aclose = getattr(self.source, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
+
+
+class WakeHarness:
+    """Injected detector/listener doubles for daemon wake-word tests."""
+
+    def __init__(self, unavailable=None):
+        self.unavailable = unavailable
+        self.detectors = []
+        self.listeners = []
+
+    def detector_factory(self, sensitivity):
+        if self.unavailable is not None:
+            raise WakeWordSetupError(self.unavailable, unavailable=True)
+        detector = FakeWakeDetector(sensitivity)
+        self.detectors.append(detector)
+        return detector
+
+    def listener_factory(self, source, detector):
+        listener = FakeWakeListener(self, source, detector)
+        self.listeners.append(listener)
+        return listener
+
+    def trigger(self):
+        if not self.listeners:
+            raise AssertionError("no wake listener")
+        self.listeners[-1].trigger()
+
+
+class WakeBackend:
+    """Call double that records whether admitted wake audio was handed over."""
+
+    name = "wake"
+    sim = True
+
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+        self.mic = None
+        self.hooks = None
+        self.wake_input = "missing"
+        self.reason = "user"
+
+    async def run(self, *, mic, settings, hooks, **kwargs):
+        self.calls += 1
+        self.mic = mic
+        self.hooks = hooks
+        self.wake_input = kwargs.get("wake_input", "missing")
+        self.entered.set()
+        await self.release.wait()
+        return self.reason
+
+
 class FakeBluetooth:
     """In-memory Bluetooth controller double for daemon tests."""
 
@@ -58,12 +146,18 @@ class FakeBluetooth:
         self.name = name
         self.on_connected = None
         self.on_disconnected = None
+        self.on_forgotten = None
+        self.other_paired = 0
         self.refresh_calls = 0
         self.scans = 0
         self.scan_result = (True, None)
+        self.stop_scans = 0
+        self.stop_scan_result = (True, None)
         self.connect_calls = []
         self.disconnect_calls = []
         self.disconnect_result = (True, None)
+        self.forget_calls = []
+        self.forget_result = (True, None)
 
     def snapshot(self):
         return {
@@ -74,6 +168,7 @@ class FakeBluetooth:
             "action": "connect" if self.connecting else None,
             "pending_mac": None,
             "devices": [dict(device) for device in self.devices],
+            "other_paired": int(self.other_paired),
             "error": None,
             "last_message": None,
             "simulated": False,
@@ -92,6 +187,21 @@ class FakeBluetooth:
     def start_scan(self):
         self.scans += 1
         return self.scan_result
+
+    def stop_scan(self):
+        self.stop_scans += 1
+        return self.stop_scan_result
+
+    def forget(self, mac):
+        self.forget_calls.append(mac)
+        ok, message = self.forget_result
+        if ok:
+            device = next((d for d in self.devices if d["mac"] == mac), None)
+            name = device.get("name") if device else self.name
+            self.devices = [d for d in self.devices if d["mac"] != mac]
+            if self.on_forgotten is not None:
+                self.on_forgotten(mac, name or self.name)
+        return ok, message
 
     def connect(self, mac):
         self.connect_calls.append(mac)
@@ -118,6 +228,38 @@ class FakeBluetooth:
             if self.on_disconnected is not None:
                 self.on_disconnected(mac, name)
         return ok, message
+
+
+class DeferredBluetooth(FakeBluetooth):
+    """Fake controller that finishes connections only when told to."""
+
+    def __init__(self, devices=None):
+        super().__init__(devices)
+        self.pending_mac = None
+        self.busy_rejections = 0
+
+    def connect(self, mac):
+        if self.pending_mac is not None:
+            self.busy_rejections += 1
+            return False, "Bluetooth is busy. Wait for the current action to finish."
+        self.pending_mac = mac
+        self.busy = True
+        self.connect_calls.append(mac)
+        return True, None
+
+    def finish_connect(self):
+        mac = self.pending_mac
+        if mac is None:
+            raise AssertionError("no pending connection")
+        self.pending_mac = None
+        self.busy = False
+        for device in self.devices:
+            if device["mac"] == mac:
+                device["paired"] = True
+                device["trusted"] = True
+                device["connected"] = True
+        if self.on_connected is not None:
+            self.on_connected(mac, self.name)
 
 
 class FakeOutput:
@@ -187,7 +329,18 @@ async def next_message(queue, predicate, timeout=1.5):
 
 
 class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
-    async def make_daemon(self, *, sim=True, backend=None, mic=None, bluetooth=None, output_factory=None, long_press_s=0.75):
+    async def make_daemon(
+        self,
+        *,
+        sim=True,
+        backend=None,
+        mic=None,
+        bluetooth=None,
+        output_factory=None,
+        wake_detector_factory=None,
+        wake_listener_factory=None,
+        long_press_s=0.75,
+    ):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         daemon = MuseThingDaemon(
@@ -198,6 +351,8 @@ class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
             mic=mic,
             bluetooth=bluetooth,
             output_factory=output_factory,
+            wake_detector_factory=wake_detector_factory,
+            wake_listener_factory=wake_listener_factory,
             long_press_s=long_press_s,
         )
         await daemon.start()
@@ -585,6 +740,9 @@ class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
             ok, message = await daemon.connect_bluetooth(mac)
             self.assertFalse(ok)
             self.assertIn("Muse pairing is open", message)
+            ok, message = await daemon.forget_bluetooth(mac)
+            self.assertFalse(ok)
+            self.assertIn("Muse pairing is open", message)
         self.assertEqual(fake.scans, 1)
         self.assertEqual(fake.connect_calls, [mac])
 
@@ -600,6 +758,12 @@ class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok)
         self.assertIn("End the conversation", message)
         ok, message = await active.connect_bluetooth(mac)
+        self.assertFalse(ok)
+        self.assertIn("End the conversation", message)
+        ok, message = active.stop_bluetooth_scan()
+        self.assertFalse(ok)
+        self.assertIn("End the conversation", message)
+        ok, message = await active.forget_bluetooth(mac)
         self.assertFalse(ok)
         self.assertIn("End the conversation", message)
         self.assertEqual(active_bluetooth.scans, 0)
@@ -1170,6 +1334,412 @@ class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
         started, message = await sim.test_speaker()
         self.assertEqual((started, message), (False, "Captions only — connect a speaker."))
         self.assertEqual(sim.snapshot()["audio"]["output"]["test"]["status"], "captions")
+
+    async def test_bluetooth_scan_stop_forget_alias_and_phone_hint(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, connected=True)])
+        fake.other_paired = 1
+        daemon, state_dir = await self.make_daemon(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        daemon._devices = []
+        fake.on_forgotten = daemon._bluetooth_forgotten
+        fake.on_connected = daemon._bluetooth_connected
+        snap = daemon.snapshot()
+        self.assertEqual(snap["bluetooth"]["other_paired"], 1)
+
+        # Rename saves an alias and shows it in the Bluetooth list and output list.
+        daemon.update_setting("output_device", "bt:" + mac)
+        self.assertEqual(daemon.rename_bluetooth(mac, "  Desk   Speaker "), "Desk Speaker")
+        snap = daemon.snapshot()
+        self.assertEqual(snap["bluetooth"]["devices"][0]["name"], "Desk Speaker")
+        self.assertEqual(snap["bluetooth"]["devices"][0]["alias"], "Desk Speaker")
+        self.assertEqual(snap["audio"]["output"]["label"], "Desk Speaker (Bluetooth)")
+        self.assertEqual(snap["audio"]["output"]["devices"][0]["label"], "Desk Speaker (Bluetooth)")
+        saved = SettingsStore(state_dir / "settings.json").settings
+        self.assertEqual(saved.bluetooth_aliases, {mac: "Desk Speaker"})
+
+        with mock.patch.object(daemon.store, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(SettingsError):
+                daemon.rename_bluetooth(mac, "Saved?")
+        self.assertEqual(daemon.snapshot()["settings"]["bluetooth_aliases"], {mac: "Desk Speaker"})
+
+        with self.assertRaises(SettingsError):
+            daemon.rename_bluetooth("bad", "Name")
+        with self.assertRaises(SettingsError):
+            daemon.rename_bluetooth(mac, "x" * 41)
+        with self.assertRaises(SettingsError):
+            daemon.rename_bluetooth(mac, 42)
+
+        # Stop scan goes through the controller and errors are shown.
+        self.assertEqual(daemon.stop_bluetooth_scan(), (True, None))
+        self.assertEqual(fake.stop_scans, 1)
+        fake.stop_scan_result = (False, "No Bluetooth scan is running.")
+        self.assertEqual(daemon.stop_bluetooth_scan(), (False, "No Bluetooth scan is running."))
+
+        # Forget removes the device, clears the alias/last speaker, and resets output to auto.
+        self.assertEqual(daemon.rename_bluetooth(mac, ""), "")
+        self.assertEqual(daemon.rename_bluetooth(mac, "Kitchen"), "Kitchen")
+        daemon._save_settings()
+        daemon.settings.last_bluetooth_mac = mac
+        daemon._save_settings()
+        self.assertEqual(await daemon.forget_bluetooth(mac.lower()), (True, None))
+        self.assertEqual(fake.forget_calls, [mac])
+        snap = daemon.snapshot()
+        self.assertEqual(snap["bluetooth"]["devices"], [])
+        self.assertEqual(snap["audio"]["output"]["selected"], "auto")
+        self.assertEqual(snap["settings"]["bluetooth_aliases"], {})
+        self.assertEqual(snap["settings"]["last_bluetooth_mac"], "")
+        self.assertEqual(fake.forget_calls, [mac])
+        saved = SettingsStore(state_dir / "settings.json").settings
+        self.assertEqual((saved.output_device, saved.bluetooth_aliases, saved.last_bluetooth_mac), ("auto", {}, ""))
+        self.assertEqual(await daemon.forget_bluetooth("bad"), (False, "That is not a valid Bluetooth address."))
+
+    async def test_boot_auto_reconnects_last_speaker_only_when_wanted(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        for selected, expect_connect in (("auto", True), ("bt:" + mac, True), ("plughw:1,0", False), ("none", False)):
+            with self.subTest(selected=selected):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                state_dir = Path(tmp.name)
+                (state_dir / "settings.json").write_text(json.dumps({
+                    "output_device": selected,
+                    "last_bluetooth_mac": mac,
+                    "onboarding_complete": True,
+                }))
+                fake = FakeBluetooth([bt_device(mac, connected=False)])
+                daemon = MuseThingDaemon(
+                    sim=False, state_dir=state_dir, enable_probes=False,
+                    backend=ManualBackend(), mic=SimMic(), bluetooth=fake,
+                )
+                fake.on_connected = daemon._bluetooth_connected
+                self.addAsyncCleanup(daemon.stop)
+                await daemon.start()
+                if expect_connect:
+                    await wait_until(lambda: mac in fake.connect_calls)
+                    self.assertEqual(daemon.snapshot()["settings"]["output_device"], selected)
+                    self.assertTrue(daemon.snapshot()["bluetooth"]["devices"][0]["connected"])
+                    saved = SettingsStore(state_dir / "settings.json").settings
+                    self.assertEqual(saved.last_bluetooth_mac, mac)
+                    self.assertEqual(saved.output_device, selected)
+                else:
+                    self.assertEqual(fake.connect_calls, [])
+                    saved = SettingsStore(state_dir / "settings.json").settings
+                    self.assertEqual(saved.last_bluetooth_mac, mac)
+
+    async def test_boot_auto_reconnect_waits_for_refresh_and_retries(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state_dir = Path(tmp.name)
+        (state_dir / "settings.json").write_text(json.dumps({
+            "output_device": "auto",
+            "last_bluetooth_mac": mac,
+            "onboarding_complete": True,
+        }))
+        fake = FakeBluetooth([bt_device(mac, connected=False)])
+        fake.refreshing = True
+        real_connect = fake.connect
+        attempts = []
+
+        def flaky_connect(target):
+            attempts.append(target)
+            if len(attempts) == 1:
+                return False, "Bluetooth is still starting."
+            return real_connect(target)
+
+        fake.connect = flaky_connect
+        daemon = MuseThingDaemon(
+            sim=False, state_dir=state_dir, enable_probes=False,
+            backend=ManualBackend(), mic=SimMic(), bluetooth=fake,
+        )
+        fake.on_connected = daemon._bluetooth_connected
+        self.addAsyncCleanup(daemon.stop)
+        with mock.patch("musething.daemon.AUTO_RECONNECT_DELAYS", (0.0, 0.02)):
+            await daemon.start()
+            await asyncio.sleep(0.05)
+            self.assertEqual(attempts, [])
+            fake.refreshing = False
+            await wait_until(lambda: mac in fake.connect_calls)
+        self.assertTrue(daemon.snapshot()["bluetooth"]["devices"][0]["connected"])
+        self.assertEqual(attempts, [mac, mac])
+        saved = SettingsStore(state_dir / "settings.json").settings
+        self.assertEqual((saved.output_device, saved.last_bluetooth_mac), ("auto", mac))
+
+    async def test_failed_boot_auto_reconnect_does_not_skip_manual_output_save(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state_dir = Path(tmp.name)
+        (state_dir / "settings.json").write_text(json.dumps({
+            "output_device": "auto",
+            "last_bluetooth_mac": mac,
+            "onboarding_complete": True,
+        }))
+        fake = DeferredBluetooth([bt_device(mac, connected=False)])
+        daemon = MuseThingDaemon(
+            sim=False, state_dir=state_dir, enable_probes=False,
+            backend=ManualBackend(), mic=SimMic(), bluetooth=fake,
+        )
+        fake.on_connected = daemon._bluetooth_connected
+        self.addAsyncCleanup(daemon.stop)
+        await daemon.start()
+        # Start a manual connection before the boot auto-reconnect task runs.
+        self.assertEqual(await daemon.connect_bluetooth(mac), (True, None))
+        self.assertEqual(fake.connect_calls, [mac])
+        # The boot attempt fails busy while the manual connection is in flight.
+        await wait_until(lambda: fake.busy_rejections == 1)
+        fake.finish_connect()
+        snap = daemon.snapshot()
+        self.assertEqual(snap["settings"]["output_device"], "bt:" + mac)
+        self.assertEqual(snap["audio"]["output"]["selected"], "bt:" + mac)
+        saved = SettingsStore(state_dir / "settings.json").settings
+        self.assertEqual(saved.output_device, "bt:" + mac)
+
+    async def test_late_boot_auto_reconnect_preserves_explicit_output_selection(self):
+        mac_a = "AA:BB:CC:DD:EE:FF"
+        mac_b = "11:22:33:44:55:66"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state_dir = Path(tmp.name)
+        (state_dir / "settings.json").write_text(json.dumps({
+            "output_device": "auto",
+            "last_bluetooth_mac": mac_a,
+            "onboarding_complete": True,
+        }))
+        fake = DeferredBluetooth([
+            bt_device(mac_a, name="Kitchen Speaker", connected=False),
+            bt_device(mac_b, name="Office Speaker", connected=False),
+        ])
+        daemon = MuseThingDaemon(
+            sim=False, state_dir=state_dir, enable_probes=False,
+            backend=ManualBackend(), mic=SimMic(), bluetooth=fake,
+        )
+        fake.on_connected = daemon._bluetooth_connected
+        self.addAsyncCleanup(daemon.stop)
+        await daemon.start()
+        await wait_until(lambda: fake.pending_mac == mac_a)
+        daemon.update_setting("output_device", "bt:" + mac_b)
+        self.assertEqual(fake.busy_rejections, 1)
+        fake.finish_connect()
+        snap = daemon.snapshot()
+        self.assertEqual(snap["settings"]["output_device"], "bt:" + mac_b)
+        self.assertEqual(snap["audio"]["output"]["selected"], "bt:" + mac_b)
+        saved = SettingsStore(state_dir / "settings.json").settings
+        self.assertEqual(saved.output_device, "bt:" + mac_b)
+
+    async def test_wake_word_starts_call_then_rearms_after_no_speech(self):
+        harness = WakeHarness()
+        backend = WakeBackend()
+        daemon, _ = await self.make_daemon(
+            backend=backend,
+            wake_detector_factory=harness.detector_factory,
+            wake_listener_factory=harness.listener_factory,
+        )
+        self.assertEqual(daemon.snapshot()["wake"]["state"], "off")
+        daemon.update_setting("wake_word_enabled", True)
+        await wait_until(
+            lambda: daemon.snapshot()["wake"]["state"] == "listening"
+            and len(harness.listeners) == 1
+        )
+        self.assertTrue(daemon.mic.active)
+        self.assertEqual(harness.detectors[0].sensitivity, "default")
+        self.assertEqual(
+            daemon.snapshot()["caption"]["text"],
+            "Say “Hey Muse” or press the dial.",
+        )
+        self.assertFalse(harness.listeners[0].closed)
+
+        daemon.open_overlay("ambient")
+        self.assertEqual(daemon.snapshot()["ui"]["overlay"], "ambient")
+        harness.trigger()
+        await asyncio.wait_for(backend.entered.wait(), 2.0)
+        snap = daemon.snapshot()
+        self.assertTrue(snap["call"]["active"])
+        self.assertIsNone(snap["ui"]["overlay"])
+        self.assertEqual(snap["wake"]["state"], "paused")
+        self.assertIs(backend.wake_input, harness.listeners[0])
+        self.assertEqual(backend.wake_input.preroll_bytes, 48000)
+
+        backend.reason = "no_speech"
+        backend.release.set()
+        await wait_until(
+            lambda: not daemon.snapshot()["call"]["active"]
+            and len(harness.listeners) >= 2
+            and daemon.snapshot()["wake"]["state"] == "listening"
+        )
+        self.assertTrue(harness.listeners[0].closed)
+        self.assertIsNot(harness.listeners[1], harness.listeners[0])
+        self.assertFalse(harness.listeners[1].closed)
+        self.assertFalse(harness.detectors[0].closed)
+        self.assertTrue(daemon.mic.active)
+        self.assertEqual(
+            daemon.snapshot()["transcript"][-1]["text"],
+            "Call ended: no speech detected.",
+        )
+
+        daemon.update_setting("wake_word_enabled", False)
+        await wait_until(
+            lambda: harness.listeners[1].closed
+            and harness.detectors[0].closed
+            and not daemon.mic.active
+        )
+        self.assertEqual(daemon.snapshot()["wake"]["state"], "off")
+
+    async def test_muted_microphone_pauses_wake_state_and_caption(self):
+        harness = WakeHarness()
+        daemon, _ = await self.make_daemon(
+            backend=WakeBackend(),
+            wake_detector_factory=harness.detector_factory,
+            wake_listener_factory=harness.listener_factory,
+        )
+        daemon.update_setting("wake_word_enabled", True)
+        await wait_until(
+            lambda: daemon.snapshot()["wake"]["state"] == "listening"
+        )
+        daemon.set_mute(True)
+        snap = daemon.snapshot()
+        self.assertEqual(snap["wake"]["state"], "muted")
+        self.assertIsNone(snap["wake"]["problem"])
+        self.assertEqual(
+            snap["caption"]["text"],
+            "Microphone is muted. Press M to unmute.",
+        )
+        daemon.set_mute(False)
+        self.assertEqual(daemon.snapshot()["wake"]["state"], "listening")
+        self.assertEqual(
+            daemon.snapshot()["caption"]["text"],
+            "Say “Hey Muse” or press the dial.",
+        )
+
+    async def test_wake_retries_after_preflight_failure(self):
+        harness = WakeHarness()
+        backend = WakeBackend()
+        with mock.patch("musething.daemon.WAKE_RETRY_SECONDS", 0.02):
+            daemon, _ = await self.make_daemon(
+                backend=backend,
+                wake_detector_factory=harness.detector_factory,
+                wake_listener_factory=harness.listener_factory,
+            )
+            daemon.update_setting("wake_word_enabled", True)
+            await wait_until(
+                lambda: daemon.snapshot()["wake"]["state"] == "listening"
+                and len(harness.listeners) == 1
+            )
+            daemon.pairing._busy = True
+            harness.trigger()
+            await wait_until(
+                lambda: daemon.snapshot()["wake"]["state"] == "error"
+                and backend.calls == 0
+                and harness.listeners[0].closed
+            )
+            self.assertEqual(daemon.snapshot()["wake"]["problem"], "Pairing is open. Finish pairing first.")
+            daemon.pairing._busy = False
+            await wait_until(
+                lambda: daemon.snapshot()["wake"]["state"] == "listening"
+                and len(harness.listeners) >= 2
+            )
+            self.assertIsNone(daemon.snapshot()["wake"]["problem"])
+            self.assertEqual(backend.calls, 0)
+            harness.trigger()
+            await asyncio.wait_for(backend.entered.wait(), 2.0)
+            self.assertEqual(backend.calls, 1)
+            self.assertIs(backend.wake_input, harness.listeners[-1])
+
+    async def test_wake_word_missing_library_reports_unavailable(self):
+        harness = WakeHarness(
+            unavailable=(
+                "Hey Muse is unavailable: the native wake-word library "
+                "(libmuse_wakeword.so) is not installed."
+            )
+        )
+        backend = WakeBackend()
+        daemon, _ = await self.make_daemon(
+            backend=backend,
+            wake_detector_factory=harness.detector_factory,
+            wake_listener_factory=harness.listener_factory,
+        )
+        daemon.update_setting("wake_word_enabled", True)
+        await wait_until(
+            lambda: daemon.snapshot()["wake"]["state"] == "unavailable"
+            and not daemon.mic.active
+        )
+        snap = daemon.snapshot()
+        self.assertIn("not installed", snap["wake"]["problem"])
+        self.assertEqual(backend.calls, 0)
+        self.assertEqual(harness.listeners, [])
+        self.assertFalse(snap["call"]["active"])
+        daemon.update_setting("wake_word_enabled", False)
+        await wait_until(lambda: daemon.snapshot()["wake"]["state"] == "off")
+
+    async def test_manual_call_preempts_wake_listening_and_rearms(self):
+        harness = WakeHarness()
+        backend = WakeBackend()
+        daemon, _ = await self.make_daemon(
+            backend=backend,
+            wake_detector_factory=harness.detector_factory,
+            wake_listener_factory=harness.listener_factory,
+        )
+        daemon.update_setting("wake_word_enabled", True)
+        await wait_until(
+            lambda: daemon.snapshot()["wake"]["state"] == "listening"
+            and len(harness.listeners) == 1
+        )
+        await daemon.start_call()
+        await asyncio.wait_for(backend.entered.wait(), 2.0)
+        self.assertEqual(backend.wake_input, "missing")
+        self.assertTrue(harness.listeners[0].closed)
+        self.assertEqual(daemon.snapshot()["wake"]["state"], "paused")
+
+        backend.reason = "user"
+        backend.release.set()
+        await wait_until(
+            lambda: not daemon.snapshot()["call"]["active"]
+            and len(harness.listeners) >= 2
+            and daemon.snapshot()["wake"]["state"] == "listening"
+        )
+        self.assertFalse(harness.listeners[1].closed)
+
+    async def test_wake_sensitivity_change_rebuilds_detector(self):
+        harness = WakeHarness()
+        backend = WakeBackend()
+        daemon, _ = await self.make_daemon(
+            backend=backend,
+            wake_detector_factory=harness.detector_factory,
+            wake_listener_factory=harness.listener_factory,
+        )
+        daemon.update_setting("wake_word_enabled", True)
+        await wait_until(
+            lambda: daemon.snapshot()["wake"]["state"] == "listening"
+            and len(harness.listeners) == 1
+        )
+        daemon.update_setting("wake_sensitivity", "high")
+        await wait_until(
+            lambda: len(harness.listeners) >= 2
+            and len(harness.detectors) >= 2
+            and daemon.snapshot()["wake"]["state"] == "listening"
+        )
+        self.assertTrue(harness.listeners[0].closed)
+        self.assertTrue(harness.detectors[0].closed)
+        self.assertEqual(harness.detectors[1].sensitivity, "high")
+        self.assertEqual(daemon.snapshot()["wake"]["sensitivity"], "high")
+
+    async def test_stop_releases_wake_listener_and_detector(self):
+        harness = WakeHarness()
+        daemon, _ = await self.make_daemon(
+            backend=WakeBackend(),
+            wake_detector_factory=harness.detector_factory,
+            wake_listener_factory=harness.listener_factory,
+        )
+        daemon.update_setting("wake_word_enabled", True)
+        await wait_until(
+            lambda: daemon.snapshot()["wake"]["state"] == "listening"
+            and len(harness.listeners) == 1
+        )
+        await daemon.stop()
+        self.assertTrue(harness.listeners[0].closed)
+        self.assertTrue(harness.detectors[0].closed)
+        self.assertFalse(daemon.mic.active)
 
 
 if __name__ == "__main__":

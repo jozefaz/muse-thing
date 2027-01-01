@@ -1015,6 +1015,7 @@ kbd {
 .cycle-btn { min-width: 84px; max-width: 148px; overflow: hidden; text-overflow: ellipsis; }
 .toggle-btn:active, .cycle-btn:active { transform: scale(0.97); }
 #set-mute-btn[aria-pressed="true"] { background: rgba(255, 154, 115, 0.16); border-color: rgba(255, 154, 115, 0.42); color: #ffd9c4; }
+#set-wake-btn[aria-pressed="true"] { background: rgba(123, 241, 200, 0.14); border-color: rgba(123, 241, 200, 0.4); color: #d9fff4; }
 .pair-window {
   display: flex;
   align-items: center;
@@ -1335,9 +1336,15 @@ kbd {
   gap: 6px;
   flex: none;
 }
-.bt-disconnect-btn {
+.bt-disconnect-btn,
+.bt-forget-btn {
   border-color: rgba(255, 154, 115, 0.34);
   color: #ffd1bd;
+}
+.bt-forget-btn.is-confirming {
+  border-color: rgba(255, 123, 123, 0.55);
+  background: rgba(255, 123, 123, 0.14);
+  color: #ffd1d1;
 }
 .bt-test-btn { border-color: rgba(123, 241, 200, 0.3); }
 .setting-note.tone-error { color: #ffc7b5; }
@@ -1530,6 +1537,41 @@ kbd {
 .setup-actions-gap { flex: 1; }
 .setup-actions .primary-btn,
 .setup-actions .ghost-btn { min-height: 34px; }
+
+.overlay-diagnostics {
+  width: min(620px, calc(100% - 24px));
+}
+.diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.diag-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+}
+.diag-grid span {
+  font-size: 9px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.diag-grid b {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.diag-grid small {
+  font-size: 10px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.diag-hint code { color: var(--text); font-family: var(--mono); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

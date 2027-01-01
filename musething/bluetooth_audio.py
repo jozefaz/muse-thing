@@ -4,9 +4,9 @@ Muse Thing sends reply PCM to a Bluetooth speaker or headphones.  The image
 runs BlueALSA, which exposes a connected A2DP sink as an ALSA PCM named
 ``bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp``.  This module talks to BlueZ
 over the system D-Bus to list audio outputs, scan, pair, trust, and connect
-them.  Pairing uses a short-lived NoInputNoOutput agent for Just Works
-speakers.  The daemon keeps captions on screen if Bluetooth is missing or a
-speaker fails.
+them, forget paired speakers, and stop scans.  Pairing uses a short-lived
+NoInputNoOutput agent for Just Works speakers.  The daemon keeps captions on
+screen if Bluetooth is missing or a speaker fails.
 """
 
 from __future__ import annotations
@@ -146,6 +146,14 @@ def audio_output_devices(devices: list[dict]) -> list[dict]:
     return outputs
 
 
+def paired_non_audio_count(devices: list[dict]) -> int:
+    """Count paired devices that are not A2DP outputs, such as a phone."""
+    return sum(
+        1 for info in devices
+        if info.get("paired") and not is_audio_output(info)
+    )
+
+
 # ---------------------------------------------------------------------------
 # BlueZ D-Bus backend
 # ---------------------------------------------------------------------------
@@ -264,6 +272,12 @@ class BlueZBackend:
                 )
             return BluetoothAudioError(
                 "Could not disconnect from the speaker. Try again in a moment."
+            )
+        if action == "forget":
+            if name == "org.bluez.Error.NotReady":
+                return BluetoothAudioError("Bluetooth is not ready yet. Try again in a moment.")
+            return BluetoothAudioError(
+                "Could not forget the speaker. Try again in a moment."
             )
         if action == "discover":
             if name == "org.bluez.Error.NotReady":
@@ -562,6 +576,31 @@ class BlueZBackend:
                 ) from exc
             raise self._wrap("disconnect", exc) from exc
 
+    def forget(self, mac: object) -> None:
+        clean = normalize_mac(mac)
+        if clean is None:
+            raise BluetoothAudioError("That is not a valid Bluetooth address.")
+        objects = self._managed_objects()
+        adapter_path, _props = self._find_adapter(objects)
+        found = self._find_device(objects, clean)
+        if found is None:
+            return
+        device_path, _device_props = found
+        adapter = self._dbus.Interface(
+            self._bus.get_object(self.BLUEZ, adapter_path), self.ADAPTER_IFACE
+        )
+        try:
+            adapter.RemoveDevice(self._dbus.ObjectPath(device_path), timeout=10)
+        except Exception as exc:
+            name = self._error_name(exc)
+            if name == "org.bluez.Error.DoesNotExist":
+                return
+            if name in _SERVICE_ERRORS:
+                raise BluetoothUnavailable(
+                    "Bluetooth service is not running. Try again after Bluetooth starts."
+                ) from exc
+            raise self._wrap("forget", exc) from exc
+
 
 # ---------------------------------------------------------------------------
 # Background controller and UI snapshot
@@ -580,6 +619,7 @@ class BluetoothAudioController:
         backend=None,
         on_connected=None,
         on_disconnected=None,
+        on_forgotten=None,
         scan_seconds: float = 8.0,
         connect_timeout_s: float = 4.0,
         connect_poll_s: float = 0.3,
@@ -588,6 +628,7 @@ class BluetoothAudioController:
         self.on_change = on_change
         self.on_connected = on_connected
         self.on_disconnected = on_disconnected
+        self.on_forgotten = on_forgotten
         self.sim = bool(sim)
         self.scan_seconds = float(scan_seconds)
         self.connect_timeout_s = float(connect_timeout_s)
@@ -601,6 +642,8 @@ class BluetoothAudioController:
             "Simulator mode: Bluetooth audio is not available." if self.sim else None
         )
         self._devices: list[dict] = []
+        self._other_paired = 0
+        self._scan_cancel = threading.Event()
         self._busy = False
         self._scanning = False
         self._refreshing = False
@@ -633,6 +676,7 @@ class BluetoothAudioController:
             "action": self._action,
             "pending_mac": self._pending_mac,
             "devices": [dict(device) for device in self._devices],
+            "other_paired": self._other_paired,
             "error": self._error,
             "last_message": self._last_message,
             "simulated": self.sim,
@@ -641,8 +685,12 @@ class BluetoothAudioController:
     def is_busy(self) -> bool:
         return self._busy or self._scanning
 
+    @property
+    def refreshing(self) -> bool:
+        return self._refreshing
+
     def is_connecting(self) -> bool:
-        return self._busy and self._action in ("connect", "disconnect")
+        return self._busy and self._action in ("connect", "disconnect", "forget")
 
     # -- passive refresh -----------------------------------------------------
     def refresh(self) -> bool:
@@ -657,7 +705,11 @@ class BluetoothAudioController:
         return True
 
     def _list_outputs(self) -> list[dict]:
-        return audio_output_devices(self.backend.list_devices())
+        return self._load_outputs()[0]
+
+    def _load_outputs(self) -> tuple[list[dict], int]:
+        devices = self.backend.list_devices()
+        return audio_output_devices(devices), paired_non_audio_count(devices)
 
     def _list_outputs_safe(self) -> list[dict] | None:
         if self.backend is None:
@@ -669,7 +721,11 @@ class BluetoothAudioController:
 
     def _refresh_worker(self) -> None:
         try:
-            result = {"devices": [dict(d) for d in self._list_outputs()]}
+            outputs, other_paired = self._load_outputs()
+            result = {
+                "devices": [dict(d) for d in outputs],
+                "other_paired": other_paired,
+            }
         except BluetoothUnavailable as exc:
             result = {"devices": [], "error": str(exc), "unavailable": True}
         except BluetoothAudioError as exc:
@@ -689,16 +745,19 @@ class BluetoothAudioController:
             self._available,
             self._problem,
             self._devices,
+            self._other_paired,
         )
         if result.get("error"):
             self._available = False
             self._problem = result["error"]
             self._devices = []
+            self._other_paired = 0
         else:
             self._available = True
             self._problem = None
             self._devices = result.get("devices", [])
-        after = (self._available, self._problem, self._devices)
+            self._other_paired = int(result.get("other_paired", 0))
+        after = (self._available, self._problem, self._devices, self._other_paired)
         if before != after:
             self._changed()
 
@@ -706,8 +765,9 @@ class BluetoothAudioController:
     def start_scan(self) -> tuple[bool, str | None]:
         if self.sim or self.backend is None:
             return False, "Bluetooth audio is simulated in demo mode."
-        if self._busy or self._scanning:
+        if self._busy or self._scanning or self._refreshing:
             return False, "Bluetooth is busy. Wait for the current action to finish."
+        self._scan_cancel.clear()
         self._busy = True
         self._scanning = True
         self._action = "scan"
@@ -719,21 +779,35 @@ class BluetoothAudioController:
         ).start()
         return True, None
 
+    def stop_scan(self) -> tuple[bool, str | None]:
+        if self.sim or self.backend is None:
+            return False, "Bluetooth audio is simulated in demo mode."
+        if not self._scanning:
+            return False, "No Bluetooth scan is running."
+        if self._scan_cancel.is_set():
+            return False, "The Bluetooth scan is already stopping."
+        self._scan_cancel.set()
+        self._last_message = "Stopping Bluetooth scan…"
+        self._changed()
+        return True, None
+
     def _scan_worker(self) -> None:
         problem: str | None = None
         unavailable = False
-        devices: list[dict] | None = None
+        outputs: list[dict] | None = None
+        other_paired = 0
+        cancelled = False
         try:
             self.backend.start_discovery()
             try:
                 if self.scan_seconds > 0:
-                    time.sleep(self.scan_seconds)
+                    cancelled = self._scan_cancel.wait(self.scan_seconds)
             finally:
                 try:
                     self.backend.stop_discovery()
                 except Exception:
                     pass
-            devices = self._list_outputs()
+            outputs, other_paired = self._load_outputs()
         except BluetoothUnavailable as exc:
             problem = str(exc)
             unavailable = True
@@ -742,14 +816,19 @@ class BluetoothAudioController:
         except Exception as exc:
             log.exception("Bluetooth scan failed")
             problem = f"Bluetooth scan failed ({type(exc).__name__})."
-        self._schedule(self._scan_done, devices, problem, unavailable)
+        self._schedule(
+            self._scan_done, outputs, problem, unavailable, other_paired, cancelled
+        )
 
     def _scan_done(
         self,
         devices: list[dict] | None,
         error: str | None,
         unavailable: bool,
+        other_paired: int = 0,
+        cancelled: bool = False,
     ) -> None:
+        self._scan_cancel.clear()
         self._busy = False
         self._scanning = False
         self._action = None
@@ -761,13 +840,26 @@ class BluetoothAudioController:
                 self._available = False
                 self._problem = error
                 self._devices = []
+                self._other_paired = 0
         else:
             self._available = True
             self._problem = None
             self._error = None
             self._devices = list(devices or [])
+            self._other_paired = int(other_paired)
             count = len(self._devices)
-            if count == 0:
+            if cancelled:
+                if count == 0:
+                    self._last_message = (
+                        "Scan stopped. No Bluetooth speakers found yet."
+                    )
+                elif count == 1:
+                    self._last_message = "Scan stopped. Found 1 Bluetooth speaker."
+                else:
+                    self._last_message = (
+                        f"Scan stopped. Found {count} Bluetooth speakers."
+                    )
+            elif count == 0:
                 self._last_message = (
                     "No Bluetooth speakers found. Put the speaker in pairing mode and try again."
                 )
@@ -784,7 +876,7 @@ class BluetoothAudioController:
             return False, "That is not a valid Bluetooth address."
         if self.sim or self.backend is None:
             return False, "Bluetooth audio is simulated in demo mode."
-        if self._busy or self._scanning:
+        if self._busy or self._scanning or self._refreshing:
             return False, "Bluetooth is busy. Wait for the current action to finish."
         self._busy = True
         self._action = "connect"
@@ -841,6 +933,7 @@ class BluetoothAudioController:
                 "mac": mac,
                 "name": name,
                 "devices": audio_output_devices(fresh),
+                "other_paired": paired_non_audio_count(fresh),
                 "message": f"Connected to {name}.",
             }
         except BluetoothUnavailable as exc:
@@ -868,6 +961,8 @@ class BluetoothAudioController:
         devices = result.get("devices")
         if devices is not None:
             self._devices = list(devices)
+        if "other_paired" in result:
+            self._other_paired = int(result["other_paired"])
         if result.get("ok"):
             self._available = True
             self._problem = None
@@ -893,7 +988,7 @@ class BluetoothAudioController:
             return False, "That is not a valid Bluetooth address."
         if self.sim or self.backend is None:
             return False, "Bluetooth audio is simulated in demo mode."
-        if self._busy or self._scanning:
+        if self._busy or self._scanning or self._refreshing:
             return False, "Bluetooth is busy. Wait for the current action to finish."
         self._busy = True
         self._action = "disconnect"
@@ -945,6 +1040,7 @@ class BluetoothAudioController:
                 "mac": mac,
                 "name": name,
                 "devices": audio_output_devices(fresh),
+                "other_paired": paired_non_audio_count(fresh),
                 "message": f"Disconnected from {name}. Captions stay on.",
             }
         except BluetoothUnavailable as exc:
@@ -972,6 +1068,8 @@ class BluetoothAudioController:
         devices = result.get("devices")
         if devices is not None:
             self._devices = list(devices)
+        if "other_paired" in result:
+            self._other_paired = int(result["other_paired"])
         if result.get("ok"):
             self._available = True
             self._problem = None
@@ -987,5 +1085,96 @@ class BluetoothAudioController:
                 self._available = False
                 self._problem = result.get("error")
             self._error = result.get("error") or "Bluetooth disconnect failed."
+            self._last_message = None
+        self._changed()
+
+    # -- forget --------------------------------------------------------------
+    def forget(self, mac: object) -> tuple[bool, str | None]:
+        clean = normalize_mac(mac)
+        if clean is None:
+            return False, "That is not a valid Bluetooth address."
+        if self.sim or self.backend is None:
+            return False, "Bluetooth audio is simulated in demo mode."
+        if self._busy or self._scanning or self._refreshing:
+            return False, "Bluetooth is busy. Wait for the current action to finish."
+        self._busy = True
+        self._action = "forget"
+        self._pending_mac = clean
+        self._error = None
+        known = next((d for d in self._devices if d["mac"] == clean), None)
+        label = known["name"] if known else clean
+        self._last_message = f"Forgetting {label}…"
+        threading.Thread(
+            target=self._forget_worker,
+            args=(clean,),
+            name="musething-bt-forget",
+            daemon=True,
+        ).start()
+        return True, None
+
+    def _forget_worker(self, mac: str) -> None:
+        error: str | None = None
+        unavailable = False
+        result: dict | None = None
+        try:
+            devices = self.backend.list_devices()
+            info = next((d for d in devices if d["mac"] == mac), None)
+            if info is None:
+                raise BluetoothAudioError(
+                    "That speaker is no longer in the Bluetooth list. Tap Refresh devices, then try again."
+                )
+            name = info["name"]
+            self.backend.forget(mac)
+            fresh = self.backend.list_devices()
+            result = {
+                "ok": True,
+                "mac": mac,
+                "name": name,
+                "devices": audio_output_devices(fresh),
+                "other_paired": paired_non_audio_count(fresh),
+                "message": f"Forgot {name}. Captions stay on.",
+            }
+        except BluetoothUnavailable as exc:
+            error = str(exc)
+            unavailable = True
+        except BluetoothAudioError as exc:
+            error = str(exc)
+        except Exception as exc:
+            log.exception("Bluetooth forget failed")
+            error = f"Could not forget the Bluetooth speaker ({type(exc).__name__})."
+        if result is None:
+            result = {
+                "ok": False,
+                "mac": mac,
+                "error": error or "Could not forget the Bluetooth speaker.",
+                "unavailable": unavailable,
+                "devices": self._list_outputs_safe(),
+            }
+        self._schedule(self._forget_done, result)
+
+    def _forget_done(self, result: dict) -> None:
+        self._busy = False
+        self._action = None
+        self._pending_mac = None
+        devices = result.get("devices")
+        if devices is not None:
+            self._devices = list(devices)
+        if "other_paired" in result:
+            self._other_paired = int(result["other_paired"])
+        if result.get("ok"):
+            self._available = True
+            self._problem = None
+            self._error = None
+            self._last_message = result.get("message")
+            if self.on_forgotten is not None:
+                try:
+                    self.on_forgotten(result["mac"], result.get("name") or result["mac"])
+                except Exception:
+                    log.exception("Bluetooth forgotten callback raised")
+        else:
+            if result.get("unavailable"):
+                self._available = False
+                self._problem = result.get("error")
+            self._error = result.get("error") or "Could not forget the Bluetooth speaker."
             self._last_message = None
         self._changed()

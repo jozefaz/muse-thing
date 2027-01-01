@@ -1,0 +1,4 @@
+#!/bin/sh
+# Check Muse Thing runtime, services, audio, state, and API health.
+export PYTHONPATH=/usr/lib/musething${PYTHONPATH:+:$PYTHONPATH}
+exec /usr/bin/python3 -m musething.doctor "$@"

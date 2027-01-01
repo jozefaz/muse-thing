@@ -1,0 +1,682 @@
+name: Build images and publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update, for example dev-image-2027-01-15'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark the release as a prerelease'
+        required: false
+        default: true
+        type: boolean
+      release_set:
+        description: 'Images to build and publish (all includes both images and all OTA .swu files)'
+        required: false
+        default: dev
+        type: choice
+        options:
+          - dev
+          - prod
+          - all
+      dry_run:
+        description: 'Build and validate only; skip the publish job'
+        required: false
+        default: false
+        type: boolean
+      clean_build:
+        description: 'Delete build/ before building (useful on self-hosted runners)'
+        required: false
+        default: false
+        type: boolean
+      hardware_verified:
+        description: 'Mark this release as hardware verified (requires an evidence URL)'
+        required: false
+        default: false
+        type: boolean
+      hardware_evidence_url:
+        description: 'HTTPS link to hardware validation evidence; required when hardware_verified is true'
+        required: false
+        default: ''
+        type: string
+  push:
+    tags:
+      - 'dev-image-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-image-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and validate images
+    # A clean Yocto build needs about 50 GiB of free disk and 16 GB of RAM, and
+    # it can take hours. The default ubuntu-latest runner has 4 vCPU, 16 GB RAM,
+    # 14 GB SSD, and a 6-hour job limit. Set the repository variable
+    # MUSETHING_BUILD_RUNNER to a larger or self-hosted runner label to use a
+    # runner with more disk. See docs/hardware-validation-runbook.md (Section 1.2).
+    runs-on: ${{ vars.MUSETHING_BUILD_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 720
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      RELEASE_SET: ${{ github.event_name == 'workflow_dispatch' && inputs.release_set || 'dev' }}
+    steps:
+      - name: Check release inputs
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+          VERIFIED_INPUT: ${{ inputs.hardware_verified }}
+          EVIDENCE_URL_INPUT: ${{ inputs.hardware_evidence_url }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ -z "$TAG_INPUT" ]; then
+            echo "The tag input is empty. Enter a release tag." >&2
+            exit 1
+          fi
+          case "$RELEASE_TAG" in
+            ""|*[!A-Za-z0-9._/-]*)
+              echo "Invalid release tag: '$RELEASE_TAG'. Use letters, digits, dot, dash, slash, or underscore." >&2
+              exit 1
+              ;;
+          esac
+          case "$RELEASE_SET" in
+            dev|prod|all) ;;
+            *)
+              echo "Unknown release_set: '$RELEASE_SET'. Use dev, prod, or all." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$VERIFIED_INPUT" = "true" ]; then
+            case "$EVIDENCE_URL_INPUT" in
+              https://*) ;;
+              *)
+                echo "hardware_verified=true needs hardware_evidence_url with an https:// link." >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          # Keep kas output (build/) on self-hosted runners for faster re-runs.
+          clean: false
+          # Do not leave the write token in .git for the Yocto build to read.
+          persist-credentials: false
+
+      - name: Clear old release output
+        run: rm -rf release release-meta
+
+      - name: Prune old build output
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.clean_build }}
+        run: rm -rf build
+
+      - name: Free disk space on GitHub-hosted runner
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          df -h /
+
+      - name: Check free disk space
+        env:
+          MIN_FREE_DISK_GIB: '50'
+        run: |
+          set -euo pipefail
+          avail_kb=$(df -Pk . | awk 'NR == 2 {print $4}')
+          need_kb=$((MIN_FREE_DISK_GIB * 1024 * 1024))
+          if [ "$avail_kb" -lt "$need_kb" ]; then
+            echo "Only $((avail_kb / 1024 / 1024)) GiB free in the workspace. A clean Yocto build needs at least ${MIN_FREE_DISK_GIB} GiB." >&2
+            echo "Set the repository variable MUSETHING_BUILD_RUNNER to a larger Linux hosted runner or a self-hosted runner with at least 50 GiB free." >&2
+            echo "See docs/hardware-validation-runbook.md Section 1.2." >&2
+            exit 1
+          fi
+          echo "Free disk: $((avail_kb / 1024 / 1024)) GiB"
+
+      - name: Check build tools
+        run: |
+          set -euo pipefail
+          for tool in node unzip python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Missing required build tool: $tool. On a self-hosted runner, run scripts/setup-ci-runner.sh --install." >&2
+              exit 1
+            fi
+          done
+          node_major=$(node -p 'process.versions.node.split(".")[0]')
+          if [ "$node_major" -lt 20 ]; then
+            echo "Node.js 20 or newer is required; found $(node --version)." >&2
+            exit 1
+          fi
+          if ! command -v docker >/dev/null 2>&1 && ! command -v podman >/dev/null 2>&1; then
+            echo "Docker or Podman is required for kas-container." >&2
+            exit 1
+          fi
+
+      - name: Install kas-container
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/siemens/kas/5.5/kas-container -o "$RUNNER_TEMP/kas-container"
+          chmod +x "$RUNNER_TEMP/kas-container"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Write build identity
+        run: |
+          set -euo pipefail
+          export BUILD_TAG="$RELEASE_TAG" \
+            BUILD_COMMIT="$GITHUB_SHA" \
+            BUILD_REF="$GITHUB_REF" \
+            BUILD_RELEASE_SET="$RELEASE_SET" \
+            BUILD_RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+
+          built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+          data = {
+              "schema": 1,
+              "source": "github-actions",
+              "tag": os.environ["BUILD_TAG"],
+              "commit": os.environ["BUILD_COMMIT"],
+              "ref": os.environ["BUILD_REF"],
+              "release_set": os.environ["BUILD_RELEASE_SET"],
+              "built_at": built_at,
+              "workflow_run_url": os.environ["BUILD_RUN_URL"],
+          }
+          with open("build-release-info.json", "w", encoding="utf-8") as handle:
+              json.dump(data, handle, indent=2)
+              handle.write("\n")
+          PY
+
+      - name: Configure shared build cache
+        env:
+          SHARED_SSTATE_DIR: ${{ vars.MUSETHING_SSTATE_DIR }}
+          SHARED_DL_DIR: ${{ vars.MUSETHING_DL_DIR }}
+        run: |
+          set -euo pipefail
+          add_cache_var() {
+            name="$1"
+            value="$2"
+            if [ -z "$value" ]; then return 0; fi
+            case "$value" in
+              /*) ;;
+              *)
+                echo "$name must be an absolute path: '$value'" >&2
+                exit 1
+                ;;
+            esac
+            case "$value" in
+              *$'\n'*|*$'\r'*)
+                echo "$name must not contain new lines." >&2
+                exit 1
+                ;;
+            esac
+            printf '%s=%s\n' "$name" "$value" >> "$GITHUB_ENV"
+          }
+          add_cache_var SSTATE_DIR "$SHARED_SSTATE_DIR"
+          add_cache_var DL_DIR "$SHARED_DL_DIR"
+
+      - name: Build selected images
+        run: |
+          set -euo pipefail
+          case "$RELEASE_SET" in
+            dev)
+              kas-container build --target musething-dev-image kas/musething.yml
+              ;;
+            prod)
+              kas-container build --target musething-prod-image kas/musething.yml
+              ;;
+            all)
+              kas-container build kas/musething.yml
+              ;;
+          esac
+
+      - name: Check flashable ZIPs
+        run: |
+          set -euo pipefail
+          deploy="build/tmp/deploy/images/superbird"
+          mkdir -p release-meta
+          check_image() {
+            image="$1"
+            zip="$deploy/musething-${image}-image-superbird-flashthing.zip"
+            test -f "$zip"
+            unzip -tq "$zip"
+            node scripts/check-flashable-zip.mjs "$zip" --info-out "release-meta/image-${image}.json"
+          }
+          case "$RELEASE_SET" in
+            dev) check_image dev ;;
+            prod) check_image prod ;;
+            all)
+              check_image dev
+              check_image prod
+              ;;
+          esac
+
+      - name: Prepare release files
+        run: |
+          set -euo pipefail
+          deploy="build/tmp/deploy/images/superbird"
+          mkdir -p release
+          copy_image() {
+            image="$1"
+            name="musething-${image}-image-superbird-flashthing.zip"
+            zip="$deploy/$name"
+            cp "$zip" "release/$name"
+            (cd release && sha256sum "$name" > "$name.sha256")
+          }
+          case "$RELEASE_SET" in
+            dev) copy_image dev ;;
+            prod) copy_image prod ;;
+            all)
+              copy_image dev
+              copy_image prod
+              for name in \
+                musething-update-dev-superbird.swu \
+                musething-update-dev-delta-superbird.swu \
+                musething-update-prod-superbird.swu \
+                musething-update-prod-delta-superbird.swu; do
+                test -f "$deploy/$name"
+                cp "$deploy/$name" "release/$name"
+                (cd release && sha256sum "$name" > "$name.sha256")
+              done
+              ;;
+          esac
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          build = json.loads(Path("build-release-info.json").read_text(encoding="utf-8"))
+          images = {}
+          for path in sorted(Path("release-meta").glob("image-*.json")):
+              image = path.stem.split("-", 1)[1]
+              raw = json.loads(path.read_text(encoding="utf-8"))
+              images[image] = {key: raw[key] for key in ("asset", "version", "description", "size", "sha256", "token_lba")}
+          ota = sorted(path.name for path in Path("release").glob("musething-update-*.swu"))
+          info = {
+              "schema": 1,
+              "tag": build["tag"],
+              "commit": build["commit"],
+              "ref": build["ref"],
+              "release_set": build["release_set"],
+              "built_at": build["built_at"],
+              "workflow_run_url": build["workflow_run_url"],
+              "images": images,
+              "ota": ota,
+          }
+          Path("release-meta/release-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+          PY
+          ls -lh release/
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload release metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-meta
+          path: release-meta/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      RELEASE_SET: ${{ github.event_name == 'workflow_dispatch' && inputs.release_set || 'dev' }}
+      HARDWARE_VERIFIED: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware_verified || 'false' }}
+      HARDWARE_EVIDENCE_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware_evidence_url || '' }}
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: release
+
+      - name: Download release metadata
+        uses: actions/download-artifact@v8
+        with:
+          name: release-meta
+          path: release-meta
+
+      - name: Check downloaded files
+        run: |
+          set -euo pipefail
+          test -f release-meta/release-info.json
+          for check in release/*.sha256; do
+            (cd release && sha256sum -c "$(basename "$check")")
+          done
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          info = json.loads(Path("release-meta/release-info.json").read_text(encoding="utf-8"))
+          if not info.get("images"):
+              raise SystemExit("release-info.json has no images")
+          for image, details in info["images"].items():
+              asset = Path("release") / details["asset"]
+              if not asset.is_file():
+                  raise SystemExit(f"Missing release asset for {image}: {asset}")
+          for name in info.get("ota", []):
+              if not (Path("release") / name).is_file():
+                  raise SystemExit(f"Missing OTA asset: {name}")
+          PY
+
+      - name: Check release tag target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Never attach assets built from one commit to a tag on another commit.
+          tag_err=$(mktemp)
+          trap 'rm -f "$tag_err"' EXIT
+          if ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" --jq '.object.type + " " + .object.sha' 2>"$tag_err"); then
+            object_type=${ref%% *}
+            tag_commit=${ref#* }
+            if [ "$object_type" = "tag" ]; then
+              tag_commit=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_commit}" --jq '.object.sha')
+            fi
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "Tag $RELEASE_TAG points to $tag_commit, not $GITHUB_SHA." >&2
+              echo "Use a new tag to build and publish a different commit." >&2
+              exit 1
+            fi
+          elif grep -q 'HTTP 404' "$tag_err"; then
+            echo "Tag $RELEASE_TAG does not exist yet."
+          else
+            cat "$tag_err" >&2
+            echo "Could not check release tag $RELEASE_TAG. Stop before publishing." >&2
+            exit 1
+          fi
+
+      - name: Validate hardware marker
+        run: |
+          set -euo pipefail
+          case "$HARDWARE_EVIDENCE_URL" in
+            "") ;;
+            https://*) ;;
+            *)
+              echo "hardware_evidence_url must use https://." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$HARDWARE_VERIFIED" = "true" ] && [ -z "$HARDWARE_EVIDENCE_URL" ]; then
+            echo "hardware_verified=true needs hardware_evidence_url." >&2
+            exit 1
+          fi
+
+      - name: Generate release manifest
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          info = json.loads(Path("release-meta/release-info.json").read_text(encoding="utf-8"))
+          server = os.environ["GITHUB_SERVER_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = info["tag"]
+          verified = os.environ.get("HARDWARE_VERIFIED", "false").lower() == "true"
+          evidence = os.environ.get("HARDWARE_EVIDENCE_URL", "").strip() or None
+          if verified and not evidence:
+              raise SystemExit("hardware_verified needs hardware_evidence_url")
+          for image, details in info["images"].items():
+              asset = details["asset"]
+              manifest = {
+                  "schema": 1,
+                  "image": image,
+                  "name": f"Muse Thing {image} image",
+                  "version": details["version"],
+                  "description": details["description"],
+                  "tag": tag,
+                  "commit": info["commit"],
+                  "asset": asset,
+                  "assetUrl": f"{server}/{repo}/releases/download/{tag}/{asset}",
+                  "releaseUrl": f"{server}/{repo}/releases/tag/{tag}",
+                  "size": details["size"],
+                  "sha256": details["sha256"],
+                  "builtAt": info["built_at"],
+                  "workflowRunUrl": info["workflow_run_url"],
+                  "releaseSet": info["release_set"],
+                  "provenance": "github-attestation",
+                  "hardwareVerified": verified,
+                  "hardwareEvidenceUrl": evidence,
+              }
+              out = Path("release") / f"musething-{image}-image-manifest.json"
+              out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+              print(f"Wrote {out}")
+          PY
+
+      - name: Attest release files
+        uses: actions/attest@v4
+        with:
+          subject-path: release/*
+
+      - name: Build changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          previous_tag=$(gh release list --exclude-drafts --limit 30 --json tagName \
+            --jq "[.[] | select(.tagName != \"$RELEASE_TAG\")][0].tagName // empty")
+          if [ -z "$previous_tag" ]; then
+            printf '{"first_release": true}\n' > release-changes.json
+            exit 0
+          fi
+          encoded_tag=$(jq -rn --arg value "$previous_tag" '$value | @uri')
+          if gh api "repos/${GITHUB_REPOSITORY}/compare/${encoded_tag}...${GITHUB_SHA}" \
+            | jq --arg previous "$previous_tag" '
+                {
+                  previous_tag: $previous,
+                  compare_url: .html_url,
+                  total_commits: .total_commits,
+                  commits: [.commits[]? | (.commit.message | split("\n")[0])]
+                }' > release-changes.json; then
+            echo "Wrote changes since $previous_tag"
+          else
+            printf '{"unavailable": true, "previous_tag": "%s"}\n' "$previous_tag" > release-changes.json
+            echo "Previous release comparison was not available; release notes will say so."
+          fi
+
+      - name: Prepare release notes
+        run: |
+          set -euo pipefail
+          export INFO_PATH="release-meta/release-info.json" \
+            RELEASE_NOTES_PATH="release-notes.md" \
+            RELEASE_CHANGES_PATH="release-changes.json" \
+            HARDWARE_VERIFIED="${HARDWARE_VERIFIED:-false}" \
+            HARDWARE_EVIDENCE_URL="${HARDWARE_EVIDENCE_URL:-}"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.parse import quote
+
+          info = json.loads(Path(os.environ["INFO_PATH"]).read_text(encoding="utf-8"))
+          server = os.environ["GITHUB_SERVER_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+          run_url = info["workflow_run_url"]
+          sha = info["commit"]
+          repo_name = repo.split("/", 1)[1]
+          flasher_url = f"https://{owner}.github.io/{repo_name}/flasher/"
+          verified = os.environ.get("HARDWARE_VERIFIED", "false").lower() == "true"
+          evidence = os.environ.get("HARDWARE_EVIDENCE_URL", "").strip()
+
+          def checksum(asset):
+              line = (Path("release") / f"{asset}.sha256").read_text(encoding="utf-8")
+              return line.split()[0]
+
+          lines = ["Muse Thing images built by GitHub Actions.", ""]
+          lines.append(f"- Release set: `{info['release_set']}`")
+          lines.append(f"- Commit: [{sha}]({server}/{repo}/commit/{sha})")
+          lines.append(f"- Workflow run: [{run_url}]({run_url})")
+          lines.append(f"- Built at: {info['built_at']}")
+          lines.append("")
+          lines.append("## Flashable images (first flash)")
+          lines.append("")
+          labels = {
+              "dev": "squashfs-lz4, Weston desktop, VNC, dev tools",
+              "prod": "ext4 read-only rootfs, Weston kiosk, Chromium faceplate",
+          }
+          for image, details in info["images"].items():
+              lines.append(
+                  f"- `{image}`: `{details['asset']}` — version {details['version']} ({labels.get(image, details['description'])}), "
+                  f"{details['size']} bytes, SHA-256 `{details['sha256']}`"
+              )
+          lines.append("")
+          if info.get("ota"):
+              lines.append("## OTA updates")
+              lines.append("")
+              lines.append("These `.swu` files update a running device. They are not first-flash ZIPs.")
+              lines.append("")
+              for name in info["ota"]:
+                  lines.append(f"- `{name}` — SHA-256 `{checksum(name)}`")
+              lines.append("")
+              lines.append("OTA install and rollback still need hardware validation before regular use.")
+              lines.append("")
+          lines += [
+              "## Flash from the browser",
+              "",
+              f"Download a ZIP from this release and open the web flasher: {flasher_url}",
+              "The page stays local: choose the downloaded ZIP, optionally paste a Muse SDK",
+              "token, then flash the Car Thing in maskrom mode from desktop Chrome or Edge.",
+              "The page shows the release checksum and blocks a flash when the file checksum does not match.",
+              "The image runs on Car Thing only and replaces the stock firmware.",
+              "",
+          ]
+          changes_path = Path(os.environ.get("RELEASE_CHANGES_PATH", "release-changes.json"))
+          try:
+              changes = json.loads(changes_path.read_text(encoding="utf-8")) if changes_path.exists() else {}
+          except (OSError, ValueError):
+              changes = {}
+
+          def escape_md(text):
+              value = " ".join(str(text).split())
+              for char in ("\\", "`", "*", "_", "[", "]", "<", ">", "#", "|"):
+                  value = value.replace(char, "\\" + char)
+              return value
+
+          lines += ["## Changes since previous release", ""]
+          previous = changes.get("previous_tag")
+          compare_url = changes.get("compare_url")
+          if isinstance(previous, str) and previous:
+              previous_url = f"{server}/{repo}/releases/tag/{quote(previous, safe='')}"
+              lines.append(f"Previous release: [{escape_md(previous)}]({previous_url})")
+              if isinstance(compare_url, str) and compare_url.startswith("https://"):
+                  lines.append(f"Compare: [all changes]({compare_url})")
+              lines.append("")
+              subjects = changes.get("commits") if isinstance(changes.get("commits"), list) else []
+              total = changes.get("total_commits") if isinstance(changes.get("total_commits"), int) else len(subjects)
+              if subjects:
+                  for subject in subjects[:20]:
+                      lines.append(f"- {escape_md(subject)}")
+                  if total > 20:
+                      lines.append(f"- ... and {total - 20} more commits in the compare link")
+              elif changes.get("unavailable"):
+                  lines.append("The previous release comparison was not available for this run.")
+              else:
+                  lines.append("No commit subjects were returned for this comparison.")
+          elif changes.get("first_release"):
+              lines.append("No previous release was found; this is the first listed release.")
+          else:
+              lines.append("The previous release comparison was not available for this run.")
+          lines.append("")
+
+          if verified and evidence:
+              lines += [
+                  "## Hardware verification",
+                  "",
+                  f"Hardware validation was recorded for this release: {evidence}",
+                  "",
+              ]
+          else:
+              lines += [
+                  "## Hardware verification",
+                  "",
+                  "**Not verified on Car Thing hardware.** Boot, display, touch, audio, Bluetooth,",
+                  "the wake word, OTA install, and the flash-token import still need hardware",
+                  f"validation. See the [hardware validation runbook]({server}/{repo}/blob/{sha}/docs/hardware-validation-runbook.md).",
+                  "",
+              ]
+          lines += [
+              "## Build provenance",
+              "",
+              "Release files are covered by a GitHub artifact attestation. Verify a downloaded file:",
+              "",
+              "```sh",
+              f"gh attestation verify {next(iter(info['images'].values()))['asset']} --repo {repo}",
+              "```",
+              "",
+          ]
+          Path(os.environ["RELEASE_NOTES_PATH"]).write_text("\n".join(lines), encoding="utf-8")
+          print(Path(os.environ["RELEASE_NOTES_PATH"]).read_text(encoding="utf-8"))
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE_INPUT: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            prerelease="$PRERELEASE_INPUT"
+          else
+            case "$RELEASE_TAG" in
+              dev-image-*) prerelease=true ;;
+              *) prerelease=false ;;
+            esac
+          fi
+          case "$RELEASE_SET" in
+            dev) title="Muse Thing dev image ${RELEASE_TAG#dev-image-}" ;;
+            prod) title="Muse Thing prod image ${RELEASE_TAG#prod-image-}" ;;
+            *) title="Muse Thing images ${RELEASE_TAG}" ;;
+          esac
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Updating existing release $RELEASE_TAG"
+            gh release upload "$RELEASE_TAG" release/* --clobber
+            assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              if [ ! -e "release/$asset" ]; then
+                echo "Removing stale release asset $asset"
+                gh release delete-asset "$RELEASE_TAG" "$asset" --yes
+              fi
+            done <<< "$assets"
+            gh release edit "$RELEASE_TAG" \
+              --title "$title" --notes-file release-notes.md --prerelease="$prerelease"
+          else
+            echo "Creating release $RELEASE_TAG"
+            args=(
+              release/*
+              --target "$GITHUB_SHA"
+              --title "$title"
+              --notes-file release-notes.md
+            )
+            if [ "$prerelease" = "true" ]; then args+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" "${args[@]}"
+          fi

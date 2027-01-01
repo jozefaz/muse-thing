@@ -298,9 +298,7 @@ class WindowsScriptTests(unittest.TestCase):
         (repo / 'scripts').mkdir(parents=True, exist_ok=True)
         (repo / 'kas').mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / 'scripts' / 'build-windows.ps1', repo / 'scripts' / 'build-windows.ps1')
-        check_script = REPO_ROOT / 'scripts' / 'check-flashable-zip.mjs'
-        if check_script.exists():
-            shutil.copy2(check_script, repo / 'scripts' / 'check-flashable-zip.mjs')
+        shutil.copy2(REPO_ROOT / 'scripts' / 'check-flashable-zip.mjs', repo / 'scripts' / 'check-flashable-zip.mjs')
         shutil.copy2(REPO_ROOT / 'kas' / 'musething.yml', repo / 'kas' / 'musething.yml')
         return repo
 
@@ -416,7 +414,7 @@ class WindowsScriptTests(unittest.TestCase):
         )
 
     def test_powershell_scripts_parse(self):
-        for name in ('start-flasher.ps1', 'flash-windows.ps1', 'build-windows.ps1', 'setup-podman-runner.ps1'):
+        for name in ('start-flasher.ps1', 'flash-windows.ps1', 'build-windows.ps1', 'setup-podman-runner.ps1', 'test-browser-flasher.ps1'):
             path = REPO_ROOT / 'scripts' / name
             result = subprocess.run(
                 [PWSH, '-NoProfile', '-Command',
@@ -920,6 +918,70 @@ class WindowsScriptTests(unittest.TestCase):
         )
         self.assertNotEqual(bad_url.returncode, 0)
         self.assertIn('must use https://', bad_url.stdout + bad_url.stderr)
+
+    def test_browser_flasher_script_validates_inputs(self):
+        script = REPO_ROOT / 'scripts' / 'test-browser-flasher.ps1'
+        zip_path = self.temp / 'image.zip'
+        zip_path.write_bytes(b'PK\x05\x06' + b'\0' * 18)
+        token_path = self.temp / 'bad-token.txt'
+        token_path.write_text('not a token\n', encoding='utf-8')
+        manifest_path = self.temp / 'manifest.json'
+        manifest_path.write_text(json.dumps({
+            'schema': 1,
+            'image': 'dev',
+            'name': 'Muse Thing dev image',
+            'version': '1.0',
+            'description': 'Test image',
+            'tag': 'dev-image-test',
+            'commit': 'a' * 40,
+            'asset': 'musething-dev-image-superbird-flashthing.zip',
+            'assetUrl': 'https://github.com/example/repo/releases/download/dev-image-test/musething-dev-image-superbird-flashthing.zip',
+            'releaseUrl': 'https://github.com/example/repo/releases/tag/dev-image-test',
+            'size': 1234,
+            'sha256': 'b' * 64,
+            'builtAt': '2027-01-15T00:00:00Z',
+            'workflowRunUrl': 'https://github.com/example/repo/actions/runs/1',
+            'hardwareVerified': False,
+            'hardwareEvidenceUrl': None,
+        }), encoding='utf-8')
+
+        missing = self.run_script(script, [
+            '-ZipPath', str(self.temp / 'missing.zip'),
+            '-LatestManifest', str(manifest_path),
+            '-TokenFile', str(token_path),
+            '-NoDownload',
+        ])
+        self.assertNotEqual(missing.returncode, 0)
+        out = missing.stdout + missing.stderr
+        self.assertIn('Image ZIP not found', out)
+
+        bad_token = self.run_script(script, [
+            '-ZipPath', str(zip_path),
+            '-LatestManifest', str(manifest_path),
+            '-TokenFile', str(token_path),
+            '-NoDownload',
+        ])
+        self.assertNotEqual(bad_token.returncode, 0)
+        out = bad_token.stdout + bad_token.stderr
+        self.assertIn('does not contain a valid Muse SDK token', out)
+        self.assertNotIn('not a token', out)
+
+        no_zip_repo = self.temp / 'no-zip-repo'
+        (no_zip_repo / 'scripts').mkdir(parents=True)
+        shutil.copy2(script, no_zip_repo / 'scripts' / script.name)
+        isolated_temp = self.temp / 'empty-temp'
+        isolated_temp.mkdir()
+        env = self.env.copy()
+        env['TEMP'] = str(isolated_temp)
+        env['TMP'] = str(isolated_temp)
+        no_zip = self.run_script(
+            no_zip_repo / 'scripts' / script.name,
+            ['-LatestManifest', str(manifest_path), '-TokenFile', str(token_path), '-NoDownload'],
+            env=env,
+            cwd=no_zip_repo,
+        )
+        self.assertNotEqual(no_zip.returncode, 0)
+        self.assertIn('No local dev image ZIP was found', no_zip.stdout + no_zip.stderr)
 
 
 if __name__ == '__main__':

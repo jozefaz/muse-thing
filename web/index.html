@@ -260,10 +260,19 @@
               <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="idle_timeout_s" id="set-idle-btn" data-focus-id="set-idle-btn">90 s</button>
             </div>
             <div class="setting-row">
+              <div><span class="row-title">Wake word</span><span class="row-sub">Say “Hey Muse” to start a conversation</span></div>
+              <button class="toggle-btn" type="button" id="set-wake-btn" data-action="toggle-setting" data-key="wake_word_enabled" data-focus-id="set-wake-btn" aria-pressed="false">Off</button>
+            </div>
+            <div class="setting-row">
+              <div><span class="row-title">Wake sensitivity</span><span class="row-sub">Low is strict; high wakes more easily</span></div>
+              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="wake_sensitivity" id="set-wake-sens-btn" data-focus-id="set-wake-sens-btn">Default</button>
+            </div>
+            <p class="setting-note" id="set-wake-note" hidden></p>
+            <div class="setting-row">
               <div><span class="row-title">Mute</span><span class="row-sub">Sends silence to Muse; the mic stays on</span></div>
               <span class="key-hint"><kbd>M</kbd></span>
             </div>
-            <p class="setting-note">Call settings apply to the next conversation.</p>
+            <p class="setting-note">Wake listening stays on this device. Audio is sent only after a wake. A wake starts a call; a call with no speech stops after 5 seconds, and a quiet call stops after the quiet-call timeout. Call settings apply to the next conversation.</p>
           </article>
 
           <article class="card setting-card wide" id="bt-card">
@@ -274,6 +283,7 @@
             </div>
             <p class="setting-note" id="set-bt-note" hidden></p>
             <div class="bt-list" id="bt-list" hidden></div>
+            <p class="setting-note" id="set-bt-other" hidden></p>
             <p class="setting-note" id="set-bt-empty">No Bluetooth audio devices yet. Put your speaker in pairing mode, then tap Scan.</p>
             <p class="setting-note" id="set-bt-help">Car Thing streams audio as a Bluetooth A2DP source. Use a USB-C hub or split power and data to keep power, network, and a USB DAC at the same time.</p>
           </article>
@@ -310,6 +320,10 @@
             <div class="kv"><span>Muse node</span><b id="set-node">—</b></div>
             <div class="kv"><span>Input devices</span><b id="set-inputs">—</b></div>
             <div class="kv"><span>Daemon</span><b id="set-version">—</b></div>
+            <div class="kv"><span>Build</span><b id="set-build">—</b></div>
+            <div class="setting-actions">
+              <button class="ghost-btn" id="set-diag-btn" type="button" data-action="open-overlay" data-overlay="diagnostics" data-focus-id="set-diag-btn">Open diagnostics</button>
+            </div>
           </article>
 
         </div>
@@ -372,6 +386,26 @@
           <button class="ghost-btn" id="out-refresh" type="button" data-action="refresh-devices" data-focus-id="out-refresh">Refresh devices</button>
         </div>
       </div>
+    </section>
+
+    <section class="overlay-panel overlay-diagnostics" id="overlay-diagnostics" data-overlay-panel="diagnostics" role="dialog" aria-modal="true" aria-labelledby="diag-title" hidden>
+      <header class="overlay-head">
+        <div><p class="eyebrow">SYSTEM CHECK</p><h2 id="diag-title">Diagnostics</h2></div>
+        <button class="ghost-btn overlay-close" id="diag-close" type="button" data-action="close-overlay" data-focus-id="diag-close">Close</button>
+      </header>
+      <div class="diag-grid scroll">
+        <div><span>Daemon</span><b id="diag-mode">—</b><small id="diag-version">—</small></div>
+        <div><span>Build</span><b id="diag-build">—</b><small id="diag-build-state">—</small></div>
+        <div><span>System</span><b id="diag-sys">—</b><small id="diag-kernel">—</small></div>
+        <div><span>Microphone</span><b id="diag-mic">—</b><small id="diag-mic-state">—</small></div>
+        <div><span>Speaker</span><b id="diag-out">—</b><small id="diag-out-state">—</small></div>
+        <div><span>Bluetooth</span><b id="diag-bt">—</b><small id="diag-bt-state">—</small></div>
+        <div><span>Network</span><b id="diag-net">—</b><small id="diag-net-state">—</small></div>
+        <div><span>Muse</span><b id="diag-muse">—</b><small id="diag-muse-state">—</small></div>
+        <div><span>Wake word</span><b id="diag-wake">—</b><small id="diag-wake-state">—</small></div>
+        <div><span>Input</span><b id="diag-input">—</b><small id="diag-input-state">—</small></div>
+      </div>
+      <p class="setting-note diag-hint">For shell checks on device, run <code>musething-doctor</code>. Add <code>--json</code> for machine-readable output.</p>
     </section>
 
     <section class="overlay-panel overlay-legend" id="overlay-legend" data-overlay-panel="legend" role="dialog" aria-modal="true" aria-labelledby="legend-title" hidden>

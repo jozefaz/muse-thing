@@ -16,7 +16,8 @@ Prerequisites: a Linux host (or WSL2 Ubuntu on Windows, see 1.1) with Docker
 or Podman, `kas-container`, `git`, `python3`, and `flashthing-cli` for native
 flashing. `node` is optional for the JS syntax check and flasher ZIP tests.
 Flashing can also run natively or in a browser on Windows (see Sections 2.3,
-2.4, and 2.6).
+2.4, and 2.6). If a dev image ZIP is already on the Releases page (Section
+1.2), skip the local build and go to Section 2.
 
 ```sh
 cd <repo>
@@ -125,6 +126,112 @@ are new and have not been run on a real Windows laptop in this workspace.
    Copy it to Windows for native or browser flashing (Sections 2.3 and 2.6), or
    flash from WSL with Section 2.4.
 
+### 1.2 Build and publish the dev image with GitHub Actions
+
+To get flashable images without a local build, use the workflow
+`.github/workflows/dev-image-release.yml` (display name **Build images and
+publish release**). The default build runs
+`kas-container build --target musething-dev-image kas/musething.yml`. A manual
+run can also choose:
+
+- **Release set:** `dev` (default), `prod` (`--target musething-prod-image`),
+  or `all` (plain `kas-container build kas/musething.yml`, which builds both
+  first-flash ZIPs and all six targets, including the OTA payloads).
+- **Mark the release as a prerelease:** on by default.
+- **Dry run:** run the build and validation, skip the publish job.
+- **Clean build:** delete `build/` before building.
+- **Hardware verified** and **hardware evidence URL:** leave hardware verified
+  off unless an HTTPS link records real Car Thing validation. The marker is
+  written into the manifest and release notes.
+
+1. Open **Actions → Build images and publish release → Run workflow**.
+2. Select the branch to build and enter a release tag, for example
+   `dev-image-2027-01-15`. Choose the release set and options above.
+3. Wait for the **build** job. It checks each selected first-flash ZIP with
+   `unzip -t` and `scripts/check-flashable-zip.mjs` (flash metadata plus a
+token-block staging test with a dummy token), rejects missing OTA files, and
+   uploads the    release files as an artifact after clearing old `release/` and
+   `release-meta/` folders. For `all`, expected OTA files are the dev and prod
+   full `.swu` files and both `.delta.swu` files.
+4. The **publish** job runs only when `dry_run` is false. It downloads the
+   release files, rechecks every `.sha256`, rejects a tag that points to
+   another commit, writes `musething-{dev,prod}-image-manifest.json`, builds
+   release notes with changes since the previous release, attests
+   `release/*` with GitHub artifact attestations, and creates or updates the
+   GitHub Release. Re-run failed jobs can repeat only this short job.
+5. Download the ZIP or OTA files from
+   [Releases](https://github.com/jozefaz/muse-thing/releases), check the
+   files, and use the ZIP in Section 2.6.
+
+Release assets include the first-flash ZIPs, OTA `.swu` files, `.sha256`
+files, and one manifest per image. Each manifest records the tag, commit,
+asset name and URL, size, SHA-256, hardware verification status, and
+provenance. The build job also writes `/etc/musething-build.json` into the
+image, so Settings and Diagnostics show the build tag, commit, and run link.
+The Pages workflow copies the newest non-draft dev manifest from Releases to
+`docs/flasher/latest-dev.json` after a release or branch push. The flasher
+shows that release card and blocks a flash when the selected ZIP does not
+match the expected checksum. Verify a downloaded file with:
+
+```sh
+gh attestation verify musething-dev-image-superbird-flashthing.zip --repo jozefaz/muse-thing
+```
+
+You can also push a tag that starts with `dev-image-`. The workflow builds the
+dev image for that commit and marks the release as a prerelease. A re-run with
+the same tag on the same commit replaces the release files. If the tag already
+points to a different commit, the publish step fails; use a new tag.
+
+Runner disk and time limits:
+
+| Runner | CPU, RAM, disk | Job time limit | Fit for this build |
+| --- | --- | --- | --- |
+| `ubuntu-latest` (default) | 4 vCPU, 16 GB RAM, 14 GB SSD | 6 hours | Not enough disk for a clean build; can also hit the time limit |
+| Larger Linux hosted runner (GitHub Team or Enterprise Cloud) | 4 vCPU, 16 GB RAM, 150 GB SSD or more | 6 hours | Enough disk; the 4 vCPU size can still hit the time limit |
+| Self-hosted Linux runner | Host hardware; use at least 50 GiB free disk and 16 GB RAM | 12 hours in this workflow (GitHub allows up to 5 days) | Best fit for clean builds and repeated runs |
+
+The workflow stops early if free disk is below 50 GiB, deletes unused
+preinstalled tools on GitHub-hosted runners before the build, and uses a
+12-hour build timeout. A clean Yocto build still needs about 50 GiB of free
+disk.
+Set the repository variable `MUSETHING_BUILD_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) to a larger Linux
+runner label or a self-hosted runner label to use either option. Optional
+repository variables `MUSETHING_SSTATE_DIR` and `MUSETHING_DL_DIR` point
+BitBake at shared cache directories on self-hosted runners. On self-hosted
+runners, checkout keeps the `build/` directory, so later runs reuse kas
+downloads and build output unless **clean build** is on. A self-hosted runner
+needs Docker or Podman, `curl`, `gh`, Node.js 20 or newer, `unzip`, `git`,
+`python3`, and at least 50 GiB of free disk. Run `scripts/setup-ci-runner.sh` to
+check the host, or `sudo scripts/setup-ci-runner.sh --install` to install
+missing apt packages and Node.js 22 when needed. The workflow also checks
+Node.js and the container engine before the build starts.
+
+On a Windows 11 laptop with WSL 2, use
+`powershell -ExecutionPolicy Bypass -File .\scripts\setup-podman-runner.ps1`.
+It checks for Podman and starts installation with `winget` or the official
+installer when Podman is missing. Then it creates or starts a Podman machine
+and runs a persistent GitHub Actions runner container
+(`musething-github-runner`) with the label `musething-yocto`. Get a runner
+registration token from **Settings → Actions → Runners → New self-hosted
+runner** and paste it at the secure prompt. Add `-Recreate` to replace the
+container, `-MemoryMb 16384` for a 16 GB machine, or `-Pat`/`GITHUB_PAT` to
+create a short-lived registration token from a personal access token. This is the community `myoung34/github-runner` image. The container does not
+mount the host Podman socket, so the kas image build still needs another
+runner setup or extra container-engine access.
+
+First-run checklist (not yet done in this workspace):
+
+- Record the run URL, runner label, peak disk use, duration, and result in the
+  evidence table.
+- Check that build identity appears in Settings and Diagnostics on the image.
+- Verify the release manifest, attestation, release notes, and the latest dev
+  card on the Pages flasher.
+- Treat the release as unverified on hardware until the Section 2.6 checks
+  pass and a maintainer reruns with **hardware verified** and an evidence URL.
+
+This workflow has not run in this workspace.
+
 ### 1.3 Build or download an image from Windows
 
 Use `scripts\build-windows.ps1` in Windows PowerShell 5.1 or newer. It has two
@@ -159,7 +266,7 @@ writes `build\tmp\deploy\images\superbird\musething-dev-image-superbird-flashthi
 and a matching `.sha256` beside it, then prints the flasher commands. The
 first local build downloads the kas image, layers, and sources and can take
 hours. On GitHub, the default `ubuntu-latest` runner has too little disk for a
-clean build; set `MUSETHING_BUILD_RUNNER` to a larger runner label.
+clean build; set `MUSETHING_BUILD_RUNNER` as in Section 1.2.
 
 **Check the GitHub Releases fallback in Windows PowerShell 5.1.** Use a public
 repository with a published dev release. Open Windows PowerShell 5.1
@@ -399,6 +506,7 @@ first-boot import. It needs no back-end server. Open it on GitHub Pages (the wor
 
 ```sh
 node scripts/serve-flasher.mjs
+# or: just flasher-serve
 # or on Linux with Python: python3 -m http.server 8000 --directory docs
 # open http://localhost:8000/flasher/ in desktop Chrome or Edge
 ```
@@ -414,9 +522,28 @@ real Car Thing, follow Section 2.6.1.
 Use a Windows laptop with desktop Chrome or Edge and a real Car Thing. Record
 the outcome in Section 2.6.2.
 
-1. **Prepare the dev image zip.** Build it on Windows with
+For a scripted run from the repository root, use:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\test-browser-flasher.ps1
+```
+
+The script finds or downloads the latest dev ZIP and release manifest, starts
+the local flasher server, opens Chrome or Edge, and checks the latest-release
+card, checksum blocking, and token field on the page. It selects the ZIP,
+clicks **Flash Car Thing**, and opens the USB prompts for you. You still paste
+the token, put the Car Thing in maskrom mode, and choose the device in each
+browser USB dialog. After the first boot, the script runs the SSH checks and
+confirms `SDK token: present`, `musething-import-token.service` success, and a
+zeroed staging block. Press Enter if SSH asks for the empty root password.
+Options: `-ZipPath <zip>`, `-LatestManifest <path>`, `-TokenFile <path>`,
+`-DeviceHost <host>`, and `-ChecksOnly` to stop after the browser checks.
+
+1. **Prepare the dev image zip.** Download
+   `musething-dev-image-superbird-flashthing.zip` from the Releases page (built
+   by the workflow in Section 1.2), build it on Windows with
    `.\scripts\build-windows.ps1` (Section 1.3), or build it on WSL2
-   (Section 1.1) and copy it to Windows. In Ubuntu:
+   (Section 1.1) and copy it to Windows. To copy a WSL2 build, in Ubuntu:
 
    ```sh
    cp build/tmp/deploy/images/superbird/musething-dev-image-superbird-flashthing.zip \

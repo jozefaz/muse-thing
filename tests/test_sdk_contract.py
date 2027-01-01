@@ -107,6 +107,8 @@ class SdkContractTests(unittest.IsolatedAsyncioTestCase):
         from musegadget.link_client import DeviceDescription, LinkSession
         from musegadget.pair import pair
         from musegadget.voice_call import VoiceCall
+        from musegadget.wakeword import WakeWordDetector
+        from musegadget.wakeword_input import WakeWordInput
         from websockets.asyncio.client import connect
 
         description = DeviceDescription("gadget-000001", "Muse Thing", __version__, {})
@@ -130,6 +132,17 @@ class SdkContractTests(unittest.IsolatedAsyncioTestCase):
             on_event=lambda event: None,
         )
         self.assertIsInstance(call.ready, asyncio.Event)
+
+        wake_call = VoiceCall(
+            session,
+            device_id="gadget-000001",
+            half_duplex=True,
+            speech_timeout=5.0,
+            speech_after_bytes=48000,
+        )
+        self.assertIsInstance(wake_call.ready, asyncio.Event)
+        inspect.signature(WakeWordDetector).bind(sensitivity="default")
+        inspect.signature(WakeWordInput).bind(object(), object(), realtime=True)
 
         inspect.signature(pair).bind(
             on_open=lambda window: None, force=False, timeout_s=300

@@ -107,7 +107,7 @@ unresolved), and no Wi-Fi and no speaker.
 | Speaker output | `VoiceCall` writes PCM to an output object with `queue_bytes`, `queued_bytes`, `write`, `flush` | No speaker. Replies show as live Avatar text captions and can play on a Bluetooth A2DP speaker through BlueALSA, or on a USB DAC in host mode through `aplay`. Captions stay as fallback | Host-tested with a fake BlueZ backend and simulator UI; real BlueZ, BlueALSA, and audio hardware unverified |
 | Controls and screen | Not part of the SDK | evdev grab of buttons and wheel; Chromium kiosk on the 800×480 screen | Not verified on hardware |
 | Persistent state | `identity.json`, `pairing.json`, `sdk_token` in the state directory | Read-only root with `/var` on the `data` partition; `/var/lib/musegadget` persists | Designed, not tested on image |
-| SDK token | `mgst_...` from gadgets.muse.ai | `musething-setup --sdk-token` writes it with mode 0600 | Unit-tested |
+| SDK token | `mgst_...` from gadgets.muse.ai | `musething-setup --sdk-token` writes it with mode 0600; the web flasher can stage it in the `env` partition tail, and `musething-import-token.service` imports and erases it on first boot. The web flasher also works without a token. | Unit-tested; first-boot import not tested on a Car Thing |
 | Pairing with the Muse app | Muse app plus an SDK token; BLE community pairing | Same | Pairing UI driven by SDK calls; not run on hardware |
 
 ### Why the SDK is a reasonable fit
@@ -145,8 +145,11 @@ unresolved), and no Wi-Fi and no speaker.
 - **512 MB RAM and a 516 MiB rootfs slot.** The prod image already carries
   Weston, Chromium, Mesa, and now Python, D-Bus, PyGObject, cryptography, and
   the SDK. Image size must be checked on the first real build.
-- **No wake word.** The SDK's wake-word library is not built in this image;
-  calls start and end from the dial, Back, or the UI.
+- **Wake word needs device validation.** The `musegadget` recipe builds the
+  SDK's native `libmuse_wakeword.so`; Settings → Conversation can turn on local
+  “Hey Muse” listening. It is off by default, pauses during calls, ends a wake
+  call with no speech after 5 s, and otherwise uses the quiet-call timeout. The
+  library build and detector accuracy on Car Thing microphones are unverified.
 
 ### Bluetooth audio routing
 

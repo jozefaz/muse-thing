@@ -38,6 +38,7 @@ from .settings import (
     validate_setting,
 )
 from .system_info import NetworkMonitor, read_system
+from . import wakeword as wakeword_support
 from .voice import (
     AudioChunk,
     CallHooks,
@@ -59,6 +60,8 @@ log = logging.getLogger("musething.daemon")
 
 MAX_TRANSCRIPT = 80
 LONG_PRESS_S = 0.75
+AUTO_RECONNECT_DELAYS = (0.0, 1.0, 2.0, 4.0)
+WAKE_RETRY_SECONDS = 5.0
 
 OVERLAY_DEFAULTS = {
     "quick-settings": "qs-mute",
@@ -66,6 +69,7 @@ OVERLAY_DEFAULTS = {
     "output": "out-auto",
     "legend": "legend-tab-buttons",
     "setup": "setup-primary",
+    "diagnostics": "diag-close",
     "ambient": None,
 }
 CALL_FOCUS_IDS = {"set-mute-btn", "set-out-btn"}
@@ -89,6 +93,7 @@ def describe_end_reason(reason: str | None) -> str:
         "overall_timeout": "Call reached its time limit.",
         "remote_end": "Muse ended the call.",
         "no_speech": "Call ended: no speech detected.",
+        "wake_backlog": "Audio capture fell behind before the call started.",
         "error": "Call failed.",
     }.get(reason, f"Call ended ({reason.replace('_', ' ')}).")
 
@@ -141,6 +146,8 @@ class MuseThingDaemon:
         mic=None,
         bluetooth=None,
         output_factory=None,
+        wake_detector_factory=None,
+        wake_listener_factory=None,
         long_press_s: float = LONG_PRESS_S,
     ) -> None:
         self.sim = bool(sim)
@@ -160,6 +167,7 @@ class MuseThingDaemon:
             sim=self.sim,
             on_connected=self._bluetooth_connected,
             on_disconnected=self._bluetooth_disconnected,
+            on_forgotten=self._bluetooth_forgotten,
         )
         if self.sim:
             self.mic = mic if mic is not None else SimMic()
@@ -217,6 +225,19 @@ class MuseThingDaemon:
         }
         self._speaker_test_task: asyncio.Task | None = None
         self._speaker_test_gen = 0
+        self._auto_reconnect_mac: str | None = None
+        self._auto_reconnect_gen = 0
+        self._stopping = False
+        self._wake_detector_factory = wake_detector_factory
+        self._wake_listener_factory = wake_listener_factory
+        self._wake_detector = None
+        self._wake_detector_sensitivity: str | None = None
+        self._wake_task: asyncio.Task | None = None
+        self._wake_listener = None
+        self._wake_input = None
+        self._wake_state = "off"
+        self._wake_problem: str | None = None
+        self._wake_gen = 0
 
         self._muse = read_muse_status(self.sim)
         self.pairing = PairingController(self.loop, self._pairing_changed, sim=self.sim)
@@ -244,6 +265,7 @@ class MuseThingDaemon:
         if self._started:
             return
         self._started = True
+        self._stopping = False
         if self.net is not None:
             self.net.start()
         if not self.sim:
@@ -252,11 +274,16 @@ class MuseThingDaemon:
                 refresh()
             self._input = EvdevInput(self._on_input_event, self.loop)
             self._input.start()
+            if self._auto_reconnect_target() is not None:
+                self._spawn(self._auto_reconnect())
         self._ticker_task = asyncio.create_task(self._ticker(), name="musething-ticker")
         if not self.settings.onboarding_complete and self.overlay is None:
             self.open_overlay("setup")
+        if self.settings.wake_word_enabled:
+            self._schedule_wake()
 
     async def stop(self) -> None:
+        self._stopping = True
         for task in list(self._key_timers.values()):
             task.cancel()
         if self._key_timers:
@@ -271,8 +298,10 @@ class MuseThingDaemon:
                 pass
             self._ticker_task = None
         await self._stop_speaker_test("Speaker test stopped.")
+        await self._stop_wake_listener()
         if self._active:
             await self.end_call("user")
+        self._close_wake_detector()
         for task in list(self._bg):
             task.cancel()
         if self._bg:
@@ -322,11 +351,14 @@ class MuseThingDaemon:
                 if ident in seen or not (device.get("paired") or device.get("connected")):
                     continue
                 seen.add(ident)
+                mac = device.get("mac")
+                alias = self.settings.bluetooth_aliases.get(normalize_mac(mac) or "")
+                name = alias or device.get("name") or ident
                 devices.append({
                     "id": ident,
-                    "label": device.get("label") or f"{device.get('name') or ident} (Bluetooth)",
+                    "label": f"{name} (Bluetooth)" if alias else (device.get("label") or f"{name} (Bluetooth)"),
                     "kind": "bluetooth",
-                    "mac": device.get("mac"),
+                    "mac": mac,
                     "paired": bool(device.get("paired")),
                     "connected": bool(device.get("connected")),
                 })
@@ -335,20 +367,124 @@ class MuseThingDaemon:
     def _bluetooth_changed(self) -> None:
         self.publish_state()
 
+    def _bluetooth_name(self, mac: object, fallback: object = None) -> str:
+        clean = normalize_mac(mac)
+        if clean is not None and clean in self.settings.bluetooth_aliases:
+            return self.settings.bluetooth_aliases[clean]
+        return str(fallback or clean or "Bluetooth speaker")
+
+    def _auto_reconnect_target(self) -> str | None:
+        """Return the saved speaker if the current output wants it."""
+        mac = normalize_mac(self.settings.last_bluetooth_mac)
+        if mac is None:
+            return None
+        if self.settings.output_device not in ("auto", bluetooth_output_id(mac)):
+            return None
+        return mac
+
+    def _bluetooth_is_connected(self, mac: str) -> bool:
+        return any(
+            device.get("mac") == mac and device.get("connected")
+            for device in self.bluetooth.snapshot().get("devices", [])
+        )
+
+    def _cancel_auto_reconnect(self) -> None:
+        """Stop retries; keep a live auto attempt marked until it finishes."""
+        self._auto_reconnect_gen += 1
+        if not self.bluetooth.is_busy():
+            self._auto_reconnect_mac = None
+
+    async def _auto_reconnect(self) -> None:
+        """Reconnect the last speaker after boot refresh, retrying briefly."""
+        mac = self._auto_reconnect_target()
+        if mac is None:
+            return
+        gen = self._auto_reconnect_gen
+        last_error: str | None = None
+        try:
+            for delay in AUTO_RECONNECT_DELAYS:
+                if delay:
+                    await asyncio.sleep(delay)
+                while getattr(self.bluetooth, "refreshing", False):
+                    await asyncio.sleep(0.05)
+                if gen != self._auto_reconnect_gen or self._auto_reconnect_target() != mac:
+                    return
+                if self._bluetooth_is_connected(mac):
+                    return
+                # Mark only the live attempt, not the wait between retries.
+                self._auto_reconnect_mac = mac
+                last_error = None
+                ok, message = self.bluetooth.connect(mac)
+                if not ok:
+                    self._auto_reconnect_mac = None
+                    last_error = message
+                    if gen != self._auto_reconnect_gen:
+                        return
+                    continue
+                while self.bluetooth.is_busy():
+                    await asyncio.sleep(0.05)
+                if self._auto_reconnect_mac != mac:
+                    return
+                # The worker finished without a success callback.
+                self._auto_reconnect_mac = None
+                if gen != self._auto_reconnect_gen or self._auto_reconnect_target() != mac:
+                    return
+            detail = f": {last_error}" if last_error else ""
+            log.info("could not auto-reconnect Bluetooth speaker %s%s", mac, detail)
+        finally:
+            if self._auto_reconnect_mac == mac:
+                self._auto_reconnect_mac = None
+
     def _bluetooth_connected(self, mac: str, name: str) -> None:
         self._cancel_speaker_test()
-        try:
-            self.store.update("output_device", bluetooth_output_id(mac))
-        except Exception as exc:
-            log.warning("could not save Bluetooth output setting: %s", exc)
+        auto = self._auto_reconnect_mac == mac
+        if auto:
+            self._auto_reconnect_mac = None
+        display = self._bluetooth_name(mac, name)
+        save_needed = False
+        if self.settings.last_bluetooth_mac != mac:
+            self.settings.last_bluetooth_mac = mac
+            save_needed = True
+        if not auto:
+            self.settings.output_device = bluetooth_output_id(mac)
+            save_needed = True
+        if save_needed and not self._save_settings():
+            log.warning("could not save Bluetooth output settings")
             self.toast("Speaker connected, but the output setting could not be saved.", "warn")
             return
-        self.toast(f"Connected to {name}. Replies play on the speaker and stay as captions.")
+        if auto:
+            self.toast(f"Reconnected to {display}. Captions stay on.")
+        else:
+            self.toast(f"Connected to {display}. Replies play on the speaker and stay as captions.")
         self.publish_state()
 
     def _bluetooth_disconnected(self, mac: str, name: str) -> None:
         self._cancel_speaker_test()
-        self.toast(f"Disconnected from {name}. Captions stay on.")
+        self.toast(f"Disconnected from {self._bluetooth_name(mac, name)}. Captions stay on.")
+        self.publish_state()
+
+    def _bluetooth_forgotten(self, mac: str, name: str) -> None:
+        self._cancel_speaker_test()
+        display = self._bluetooth_name(mac, name)
+        clean = normalize_mac(mac)
+        if clean is None:
+            return
+        changed = False
+        if self.settings.bluetooth_aliases.pop(clean, None) is not None:
+            changed = True
+        if self.settings.last_bluetooth_mac == clean:
+            self.settings.last_bluetooth_mac = ""
+            changed = True
+        if self.settings.output_device == bluetooth_output_id(clean):
+            self.settings.output_device = "auto"
+            changed = True
+        self._output_error = None
+        if changed and not self._save_settings():
+            log.warning("could not save settings after forgetting Bluetooth speaker")
+            self.toast(f"Forgot {display}, but settings could not be saved.", "warn")
+            self.publish_state()
+            return
+        self.toast(f"Forgot {display}. Captions stay on.")
         self.publish_state()
 
     def _volume_setting_for(self, choice: dict) -> tuple[str | None, str | None, int | None]:
@@ -451,7 +587,13 @@ class MuseThingDaemon:
                 }
             return {
                 "source": "state",
-                "text": "Press the dial and just talk.",
+                "text": (
+                    "Say “Hey Muse” or press the dial."
+                    if self._wake_public_state() == "listening"
+                    else "Microphone is muted. Press M to unmute."
+                    if self._wake_public_state() == "muted"
+                    else "Press the dial and just talk."
+                ),
                 "live": False,
                 "hint": True,
                 "final": True,
@@ -532,6 +674,223 @@ class MuseThingDaemon:
         self.toast(message, "error")
         self.publish_state()
 
+    def _close_wake_detector(self) -> None:
+        detector = self._wake_detector
+        self._wake_detector = None
+        self._wake_detector_sensitivity = None
+        wakeword_support.close_detector(detector)
+
+    def _wake_public_state(self) -> str:
+        if not self.settings.wake_word_enabled:
+            return "off"
+        if self._active:
+            return "paused"
+        if self.mic.muted:
+            return "muted"
+        if self._wake_state == "off":
+            return "starting"
+        return self._wake_state
+
+    def _set_wake_state(
+        self,
+        state: str,
+        problem: str | None = None,
+        *,
+        gen: int | None = None,
+        publish: bool = True,
+    ) -> None:
+        if gen is not None and gen != self._wake_gen:
+            return
+        changed = state != self._wake_state or problem != self._wake_problem
+        self._wake_state = state
+        self._wake_problem = problem
+        if changed and publish:
+            self.publish_state()
+
+    def _schedule_wake(self) -> None:
+        if self._stopping or self._active or not self.settings.wake_word_enabled:
+            return
+        task = self._wake_task
+        if task is not None and not task.done():
+            return
+        self._wake_gen += 1
+        gen = self._wake_gen
+        self._set_wake_state("starting", None, gen=gen, publish=False)
+        task = asyncio.create_task(self._wake_loop(gen), name="musething-wake")
+        self._wake_task = task
+
+        def done(finished: asyncio.Task) -> None:
+            if self._wake_task is finished:
+                self._wake_task = None
+
+        task.add_done_callback(done)
+        self.publish_state()
+
+    async def _stop_wake_listener(self) -> None:
+        self._wake_gen += 1
+        task = self._wake_task
+        self._wake_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        listener = self._wake_listener
+        self._wake_listener = None
+        if listener is not None:
+            try:
+                await listener.aclose()
+            except Exception:
+                log.warning("could not close wake-word listener", exc_info=True)
+        if not self._active and self.mic.active:
+            try:
+                await asyncio.to_thread(self.mic.stop)
+            except Exception:
+                log.warning("microphone stop failed after wake listening", exc_info=True)
+
+    async def _wake_reconfigure(self) -> None:
+        await self._stop_wake_listener()
+        if self._stopping:
+            return
+        if not self.settings.wake_word_enabled:
+            self._wake_state = "off"
+            self._wake_problem = None
+            if not self._active:
+                self._close_wake_detector()
+            self.publish_state()
+            return
+        if self._active:
+            self.publish_state()
+            return
+        self._schedule_wake()
+
+    async def _wake_loop(self, gen: int) -> None:
+        while True:
+            retry = await self._wake_attempt(gen)
+            if not retry or gen != self._wake_gen:
+                return
+            await asyncio.sleep(WAKE_RETRY_SECONDS)
+
+    async def _wake_attempt(self, gen: int) -> bool:
+        """Run one idle listening attempt; return True to retry shortly."""
+        listener = None
+        handed_off = False
+        try:
+            if gen != self._wake_gen or self._active or self._stopping:
+                return False
+            self._set_wake_state("starting", None, gen=gen)
+            try:
+                await asyncio.to_thread(self.mic.start)
+            except MicError as exc:
+                self._set_wake_state("error", str(exc)[:180], gen=gen)
+                return True
+            except Exception as exc:
+                self._set_wake_state(
+                    "error", f"Microphone could not start ({type(exc).__name__}).", gen=gen
+                )
+                return True
+            if gen != self._wake_gen:
+                return False
+            sensitivity = self.settings.wake_sensitivity
+            try:
+                if (
+                    self._wake_detector is not None
+                    and self._wake_detector_sensitivity != sensitivity
+                ):
+                    self._close_wake_detector()
+                if self._wake_detector is None:
+                    factory = self._wake_detector_factory or wakeword_support.create_detector
+                    self._wake_detector = factory(sensitivity)
+                    self._wake_detector_sensitivity = sensitivity
+            except wakeword_support.WakeWordSetupError as exc:
+                state = "unavailable" if exc.unavailable else "error"
+                self._set_wake_state(state, str(exc)[:180], gen=gen)
+                return not exc.unavailable
+            except Exception as exc:
+                self._set_wake_state(
+                    "error",
+                    f"Wake word could not start ({type(exc).__name__}).",
+                    gen=gen,
+                )
+                return True
+            try:
+                factory = self._wake_listener_factory or wakeword_support.create_listener
+                listener = factory(self.mic.frames(), self._wake_detector)
+            except wakeword_support.WakeWordSetupError as exc:
+                state = "unavailable" if exc.unavailable else "error"
+                self._set_wake_state(state, str(exc)[:180], gen=gen)
+                return not exc.unavailable
+            except Exception as exc:
+                self._set_wake_state(
+                    "error",
+                    f"Wake-word listener could not start ({type(exc).__name__}).",
+                    gen=gen,
+                )
+                return True
+            self._wake_listener = listener
+            self._set_wake_state("listening", None, gen=gen)
+            try:
+                detected = await listener.wait()
+            except wakeword_support.WakeWordSetupError as exc:
+                state = "unavailable" if exc.unavailable else "error"
+                self._set_wake_state(state, str(exc)[:180], gen=gen)
+                return not exc.unavailable
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.exception("wake-word listener failed")
+                self._set_wake_state(
+                    "error", f"Wake-word listener failed ({type(exc).__name__}).", gen=gen
+                )
+                return True
+            if gen != self._wake_gen:
+                return False
+            if not detected:
+                self._set_wake_state(
+                    "error", "Microphone stopped while waiting for Hey Muse.", gen=gen
+                )
+                return True
+            self._wake_listener = None
+            accepted = await self._begin_call(wake_input=listener)
+            if accepted:
+                handed_off = True
+                return False
+            if self._active:
+                return False
+            self._set_wake_state(
+                "error", self._error or "The call could not start.", gen=gen
+            )
+            return True
+        except asyncio.CancelledError:
+            raise
+        except wakeword_support.WakeWordSetupError as exc:
+            state = "unavailable" if exc.unavailable else "error"
+            self._set_wake_state(state, str(exc)[:180], gen=gen)
+            return not exc.unavailable
+        except Exception as exc:
+            log.exception("wake-word listener failed")
+            self._set_wake_state(
+                "error", f"Wake-word listener failed ({type(exc).__name__}).", gen=gen
+            )
+            return True
+        finally:
+            if self._wake_listener is listener:
+                self._wake_listener = None
+            if listener is not None and not handed_off:
+                try:
+                    await listener.aclose()
+                except Exception:
+                    log.warning("could not close wake-word listener", exc_info=True)
+            if (
+                not handed_off
+                and gen == self._wake_gen
+                and not self._active
+                and not self._stopping
+                and self.mic.active
+            ):
+                try:
+                    await asyncio.to_thread(self.mic.stop)
+                except Exception:
+                    log.warning("microphone stop failed after wake listening", exc_info=True)
+
     async def toggle_call(self) -> None:
         if self._active:
             await self.end_call("user")
@@ -541,17 +900,30 @@ class MuseThingDaemon:
     async def start_call(self) -> None:
         if self._active:
             return
+        await self._stop_wake_listener()
+        if self._active:
+            return
+        if not await self._begin_call():
+            if self.settings.wake_word_enabled:
+                self._schedule_wake()
+
+    async def _begin_call(self, wake_input=None) -> bool:
+        if self._active:
+            return False
+        if wake_input is not None and self.overlay is not None:
+            self.overlay = None
+            self.focus = None
         if self._speaker_test_task is not None and not self._speaker_test_task.done():
             await self._stop_speaker_test("Speaker test stopped for the call.")
         if self.pairing.is_open() or self.pairing.is_busy():
             self._fail_preflight("Pairing is open. Finish pairing first.", "pairing_busy")
-            return
+            return False
         if not self.sim and self.bluetooth.is_connecting():
             self._fail_preflight(
                 "Bluetooth speaker setup is busy. Wait for it to finish.",
                 "bluetooth_busy",
             )
-            return
+            return False
         if not self.sim:
             self.refresh_muse_status()
             if not self._muse.get("paired"):
@@ -559,7 +931,7 @@ class MuseThingDaemon:
                     "Not paired yet. Add an SDK token and pair in Settings."
                 )
                 self._fail_preflight(message, "not_paired")
-                return
+                return False
 
         self._call_gen += 1
         gen = self._call_gen
@@ -576,10 +948,14 @@ class MuseThingDaemon:
         self._ready_at = None
         self._ended_at = None
         self._stop_reason = None
+        self._wake_input = wake_input
         self._bubbles.clear()
         self._last_phase = "starting"
         self.publish_state()
-        self._call_task = asyncio.create_task(self._run_call(gen), name="musething-call")
+        self._call_task = asyncio.create_task(
+            self._run_call(gen, wake_input), name="musething-call"
+        )
+        return True
 
     async def end_call(self, reason: str = "user") -> None:
         if not self._active:
@@ -595,14 +971,24 @@ class MuseThingDaemon:
             except Exception:
                 log.exception("call task raised during shutdown")
 
-    async def _run_call(self, gen: int) -> None:
+    async def _run_call(self, gen: int, wake_input=None) -> None:
         reason: str | None = None
         error: str | None = None
         code: str | None = None
         try:
             await asyncio.to_thread(self.mic.start)
             hooks = CallHooks(self, gen)
-            reason = await self.backend.run(mic=self.mic, settings=self.settings, hooks=hooks)
+            if wake_input is None:
+                reason = await self.backend.run(
+                    mic=self.mic, settings=self.settings, hooks=hooks
+                )
+            else:
+                reason = await self.backend.run(
+                    mic=self.mic,
+                    settings=self.settings,
+                    hooks=hooks,
+                    wake_input=wake_input,
+                )
         except asyncio.CancelledError:
             reason = self._stop_reason or "user"
         except VoiceError as exc:
@@ -617,6 +1003,13 @@ class MuseThingDaemon:
             )
             code, reason = "internal", "error"
         finally:
+            if wake_input is not None:
+                if self._wake_input is wake_input:
+                    self._wake_input = None
+                try:
+                    await wake_input.aclose()
+                except Exception:
+                    log.warning("could not close wake-word listener", exc_info=True)
             try:
                 await asyncio.to_thread(self.mic.stop)
             except Exception:
@@ -636,6 +1029,8 @@ class MuseThingDaemon:
                     self._reason = reason or self._stop_reason or "remote_end"
                 self._bubbles.clear()
                 self._last_phase = "idle"
+                if not self.settings.wake_word_enabled:
+                    self._close_wake_detector()
                 if self._error:
                     self._add_entry("system", f"Call failed: {self._error}")
                     self.toast(self._error, "error")
@@ -644,6 +1039,8 @@ class MuseThingDaemon:
                 self.refresh_muse_status()
                 self._publish_meter(force=True)
                 self.publish_state()
+                if not self._stopping:
+                    self._schedule_wake()
 
     def call_ready(self, gen: int) -> None:
         if gen != self._call_gen or not self._active or self._ready:
@@ -777,7 +1174,7 @@ class MuseThingDaemon:
             return True
         except OSError as exc:
             log.warning("could not save settings: %s", exc)
-            self.toast("Could not save setup progress.", "warn")
+            self.toast("Could not save settings.", "warn")
             return False
 
     def _setup_step(self) -> str:
@@ -910,19 +1307,18 @@ class MuseThingDaemon:
         if key == "output_device":
             self._output_error = None
             self._cancel_speaker_test("Speaker test stopped.")
+            self._cancel_auto_reconnect()
             if not self.sim and is_bluetooth_output(clean):
                 mac = mac_from_output_id(clean)
-                connected = any(
-                    device.get("mac") == mac and device.get("connected")
-                    for device in self.bluetooth.snapshot().get("devices", [])
-                )
-                if mac is not None and not connected:
+                if mac is not None and not self._bluetooth_is_connected(mac):
                     if self._active:
                         self.toast("End the conversation before connecting a Bluetooth speaker.", "warn")
                     else:
                         ok, message = self.bluetooth.connect(mac)
                         if not ok and message:
                             self.toast(message, "warn")
+        if key in ("wake_word_enabled", "wake_sensitivity"):
+            self._spawn(self._wake_reconfigure())
         self.publish_state()
         return clean
 
@@ -964,6 +1360,7 @@ class MuseThingDaemon:
             message = "Muse pairing is open. Finish pairing first."
             self.toast(message, "warn")
             return False, message
+        self._cancel_auto_reconnect()
         await self._stop_speaker_test("Speaker test stopped.")
         ok, message = self.bluetooth.connect(clean)
         if not ok and message:
@@ -983,12 +1380,67 @@ class MuseThingDaemon:
             message = "Muse pairing is open. Finish pairing first."
             self.toast(message, "warn")
             return False, message
+        self._cancel_auto_reconnect()
         await self._stop_speaker_test("Speaker test stopped.")
         ok, message = self.bluetooth.disconnect(clean)
         if not ok and message:
             self.toast(message, "warn")
         self.publish_state()
         return ok, message
+
+    def stop_bluetooth_scan(self) -> tuple[bool, str | None]:
+        if self._active:
+            message = "End the conversation before scanning for Bluetooth speakers."
+            self.toast(message, "warn")
+            return False, message
+        ok, message = self.bluetooth.stop_scan()
+        if not ok and message:
+            self.toast(message, "warn")
+        self.publish_state()
+        return ok, message
+
+    async def forget_bluetooth(self, mac: object) -> tuple[bool, str | None]:
+        clean = normalize_mac(mac)
+        if clean is None:
+            return False, "That is not a valid Bluetooth address."
+        if self._active:
+            message = "End the conversation before changing Bluetooth audio."
+            self.toast(message, "warn")
+            return False, message
+        if self.pairing.is_open() or self.pairing.is_busy():
+            message = "Muse pairing is open. Finish pairing first."
+            self.toast(message, "warn")
+            return False, message
+        self._cancel_auto_reconnect()
+        await self._stop_speaker_test("Speaker test stopped.")
+        ok, message = self.bluetooth.forget(clean)
+        if not ok and message:
+            self.toast(message, "warn")
+        self.publish_state()
+        return ok, message
+
+    def rename_bluetooth(self, mac: object, name: object) -> str:
+        clean = normalize_mac(mac)
+        if clean is None:
+            raise SettingsError("That is not a valid Bluetooth address.")
+        if not isinstance(name, str):
+            raise SettingsError("Speaker name must be text.")
+        alias = " ".join(name.split())
+        if len(alias) > 40:
+            raise SettingsError("Speaker name must be 40 characters or fewer.")
+        aliases = dict(self.settings.bluetooth_aliases)
+        if alias:
+            aliases[clean] = alias
+        else:
+            aliases.pop(clean, None)
+        previous = self.settings.bluetooth_aliases
+        self.settings.bluetooth_aliases = aliases
+        if not self._save_settings():
+            self.settings.bluetooth_aliases = previous
+            raise SettingsError("Could not save the speaker name.")
+        self.publish_state()
+        self.toast(f"Renamed speaker to {alias}." if alias else "Speaker name reset.")
+        return alias
 
     def refresh_devices(self) -> None:
         if not self.sim:
@@ -1502,6 +1954,26 @@ class MuseThingDaemon:
                 if self._active and self._started_at else None
             ),
         }
+        wake_state = self._wake_public_state()
+        wake = {
+            "enabled": bool(self.settings.wake_word_enabled),
+            "state": wake_state,
+            "problem": None if wake_state == "off" else self._wake_problem,
+            "sensitivity": self.settings.wake_sensitivity,
+            "label": wakeword_support.WAKE_WORD_LABEL,
+            "speech_timeout_s": wakeword_support.WAKE_SPEECH_TIMEOUT_S,
+        }
+        bluetooth = self.bluetooth.snapshot()
+        decorated_devices = []
+        for device in bluetooth.get("devices", []):
+            entry = dict(device)
+            alias = self.settings.bluetooth_aliases.get(normalize_mac(entry.get("mac")) or "")
+            if alias:
+                entry["alias"] = alias
+                entry["name"] = alias
+                entry["label"] = f"{alias} (Bluetooth)"
+            decorated_devices.append(entry)
+        bluetooth["devices"] = decorated_devices
         return {
             "service": "musething",
             "version": __version__,
@@ -1519,7 +1991,8 @@ class MuseThingDaemon:
             "call": call,
             "muse": dict(self._muse),
             "pairing": {**self.pairing.snapshot(), "simulated": self.sim},
-            "bluetooth": self.bluetooth.snapshot(),
+            "wake": wake,
+            "bluetooth": bluetooth,
             "audio": {
                 "mic": {**mic_meter, **mic_info},
                 "output": output,
@@ -1533,9 +2006,13 @@ class MuseThingDaemon:
                 "mic_threshold": self.settings.mic_threshold,
                 "idle_timeout_s": self.settings.idle_timeout_s,
                 "overall_timeout_s": self.settings.overall_timeout_s,
+                "wake_word_enabled": self.settings.wake_word_enabled,
+                "wake_sensitivity": self.settings.wake_sensitivity,
                 "output_device": self.settings.output_device,
                 "volume_bluetooth": self.settings.volume_bluetooth,
                 "volume_device": self.settings.volume_device,
+                "bluetooth_aliases": dict(self.settings.bluetooth_aliases),
+                "last_bluetooth_mac": self.settings.last_bluetooth_mac,
             },
             "choices": CHOICES,
             "transcript": [dict(entry) for entry in self.transcript],

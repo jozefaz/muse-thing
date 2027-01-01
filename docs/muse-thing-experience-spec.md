@@ -34,11 +34,19 @@ speakers with state and MAC tail; it includes Scan, Refresh devices, and Test
 these speakers. Volume saves separately for Bluetooth and USB outputs in 10%
 steps. Test speaker plays a generated 1-second chime (or reports captions only),
 and Bluetooth Disconnect drives offline/captions-fallback states while Auto
-skips the offline speaker. The simulator sends the same down/up events from the
-keyboard. These parts are host-tested and simulator-checked with fake backends;
-real Car Thing key timing, real Bluetooth pairing/disconnect, `aplay` chime
-volume, and speaker selection in the wizard are still **Validate**. The rest
-of Phase 0 remains **Spec**.
+skips the offline speaker. Bluetooth extras now include Stop scan, Forget with
+confirmation, saved aliases shown in lists, last-speaker auto-reconnect on boot
+when output is Auto or that speaker, and a paired phone-audio hint. Settings →
+Hardware & system opens Diagnostics with daemon, microphone, speaker,
+Bluetooth, network, Muse, input, and system facts; the installed
+`musething-doctor` command checks runtime imports, tools, services, kernel
+options, ALSA/BlueALSA, state permissions, and API health. The simulator sends
+the same down/up events from the keyboard. These parts are host-tested and
+simulator-checked with fake backends; real Car Thing key timing, real Bluetooth
+pairing/disconnect/forget, `aplay` chime volume, and speaker selection in the
+wizard are still **Validate**. Hardware build/flash/check steps are in
+`docs/hardware-validation-runbook.md`; task status is in
+`docs/muse-thing-followups.md`. The rest of Phase 0 remains **Spec**.
 
 ---
 
@@ -471,12 +479,15 @@ and Test speaker buttons sit under the Speaker row. Real output volume and
 | Help text | `set-bt-help` | A2DP source explanation, USB-C hub/splitter advice, and coexistence note: Muse BLE pairing and Bluetooth audio share the radio; setup is blocked while Muse pairing is open and vice versa. |
 
 **Now:** connected rows offer **Disconnect**; the selected row also offers
-**Test**; disconnect keeps the saved selection but marks it offline with
-captions fallback, and Auto skips it. **Remaining target additions:**
-auto-reconnect last speaker on boot, forget device with confirmation
-(untrust/remove), rename alias, and a “Connected to phone audio?” hint if a
-non-audio device is paired but hidden from the speaker list. Scanning stops
-after about 8 seconds and reports “Found N speakers” or the no-results hint.
+**Test**; paired rows offer **Forget** with a second-tap confirmation;
+disconnect keeps the saved selection but marks it offline with captions
+fallback, and Auto skips it. Scan toggles to **Stop scan** and reports the
+result. The last speaker auto-reconnects on boot when output is Auto or that
+speaker. Pair aliases save and appear in lists/output; rename is available
+through `rename_bluetooth` until on-screen text entry exists. Paired non-audio
+devices show a phone-audio hint (`other_paired`). **Remaining:** rename text
+entry, real BlueZ validation of Forgetting/auto-reconnect, and hardware
+verification.
 
 #### 4.5.5 Controls card (existing, enhanced)
 
@@ -998,7 +1009,7 @@ valuable polish; **P2** future/Round 2. Status: **Now**, **Spec**, **Validate**.
 | FR-VC-07 | P1 | Replay last reply action when speaker active; disabled reason otherwise. | Spec; needs SDK replay or local buffered PCM policy. |
 | FR-VC-08 | P1 | Caption size/contrast/keep-on-Face settings. | Spec. |
 | FR-VC-09 | P1 | Input test screen: 4-channel levels, dBFS, mute, mic health. | Spec. |
-| FR-VC-10 | P2 | Wake word, follow-up mode, continuous conversation, dictation, notes, reminders, translations. | Future (Round 2). |
+| FR-VC-10 | P2 | Wake word, follow-up mode, continuous conversation, dictation, notes, reminders, translations. | Wake word opt-in implemented (off by default); follow-up and the other items are Future (Round 2). |
 
 ### 8.3 Audio routing, Bluetooth, and USB audio
 
@@ -1007,10 +1018,10 @@ valuable polish; **P2** future/Round 2. Status: **Now**, **Spec**, **Validate**.
 | FR-AU-01 | P0 | No internal speaker; captions always produced; no speaker never blocks a call. | Now. |
 | FR-AU-02 | P0 | Auto route: connected Bluetooth speaker → non-card-0 USB/ALSA → card 0 → captions; disconnected Bluetooth skipped. | Now. |
 | FR-AU-03 | P0 | Bluetooth A2DP source via BlueALSA; PCM `bluealsa:DEV=MAC,PROFILE=a2dp`; player via `aplay`. | Now (host syntax/fake backend only); Validate hardware. |
-| FR-AU-04 | P0 | Bluetooth scan, pair, trust, connect, disconnect, busy guards, pause during Muse pairing/call, list states and errors. | Partial Now (disconnect added); Validate real BlueZ; add cancel/forget UI. |
+| FR-AU-04 | P0 | Bluetooth scan, pair, trust, connect, disconnect, busy guards, pause during Muse pairing/call, list states and errors. | Partial Now: scan stop, forget confirmation UI, alias display and API rename, last-speaker auto-reconnect, phone-audio hint; Validate real BlueZ. |
 | FR-AU-05 | P0 | Selected Bluetooth offline uses NullOutput immediately; mid-reply failure degrades to captions with warning and keeps call. | Now. |
 | FR-AU-06 | P1 | Volume 0–100% per output, test speaker chime, quiet/Sound panel, sound cues optional. | Partial Now: per-type volume (Bluetooth/USB), 1-second test chime, captions-only result; Sound panel cues remain Spec; Validate real audio. |
-| FR-AU-07 | P1 | Forgetting/renaming speaker, auto-reconnect last speaker, fallback explanation in UI. | Partial Now: disconnect and offline fallback UI; forget/rename/auto-reconnect Spec; Validate. |
+| FR-AU-07 | P1 | Forgetting/renaming speaker, auto-reconnect last speaker, fallback explanation in UI. | Partial Now: disconnect/offline UI, forget with confirm, boot auto-reconnect, alias save/display/API rename; rename text entry Spec; Validate. |
 | FR-AU-08 | P1 | USB DAC detection/selection, role switch guidance, safe reboot flow. | Partial Now (auto detect, docs); Spec UI role switch; Validate. |
 | FR-AU-09 | P2 | A2DP sink/bridge, multi-speaker, equalizer, soundscapes, playback from local/stream source. | Future; Validate value/radio limits. |
 
@@ -1022,7 +1033,7 @@ valuable polish; **P2** future/Round 2. Status: **Now**, **Spec**, **Validate**.
 | FR-CN-02 | P0 | SDK token stored 0600, never shown in UI/API/logs; missing/invalid states explained. | Now. |
 | FR-CN-03 | P0 | Network chip/card show interface/IP/online; offline does not crash; Muse calls report clear errors. | Now; add Network & USB detail page and re-check action. |
 | FR-CN-04 | P0 | USB mode tradeoff visible in UI/docs; device mode network and host mode DAC/network explained; no destructive switch without confirm. | Partial Now (docs); Spec UI; Validate BSP helper. |
-| FR-CN-05 | P0 | Diagnostics shows all service, input, Bluetooth, audio, network, system facts; failures include next step. | Partial Now (facts); Spec screen. |
+| FR-CN-05 | P0 | Diagnostics shows all service, input, Bluetooth, audio, network, system facts; failures include next step. | Partial Now: Diagnostics overlay + `musething-doctor` command; Validate on device. |
 | FR-CN-06 | P1 | Updates screen with real OTA state or honest “not configured”; install/reboot/rollback flow. | Spec; Validate SWUpdate integration. |
 | FR-CN-07 | P1 | Display brightness/night mode/ambient timeout with real backlight path or software fallback. | Spec; Validate backlight. |
 | FR-CN-08 | P1 | Reset settings vs full reset, restart daemon, reboot/power off confirmed. | Spec; Validate permissions/BSP commands. |
@@ -1141,7 +1152,12 @@ valuable polish; **P2** future/Round 2. Status: **Now**, **Spec**, **Validate**.
   `set_tab`, call/mute actions.
 - `POST /api/input` simulator-only: key preset/select/back/mute and wheel.
 - Settings keys now: `mic_gain_db`, `mic_threshold`, `idle_timeout_s`,
-  `overall_timeout_s`, `output_device`, `mic_muted`; choices exposed in state.
+  `overall_timeout_s`, `output_device`, `mic_muted`, `wake_word_enabled`,
+  `wake_sensitivity`; choices exposed in state. The daemon listens locally for
+  “Hey Muse” while idle when `wake_word_enabled` is true, using the SDK's
+  `WakeWordDetector` and `WakeWordInput`. A wake opens a call with pre-roll;
+  `speech_timeout=5` ends a call with no speech as `no_speech`, and the normal
+  `idle_timeout_s` ends a call after speech goes quiet.
 
 ### 10.2 Proposed state additions
 
@@ -1324,7 +1340,7 @@ Back: pop overlay → base tab → Home; long Back: Home always
 | No battery/LED/light sensor/haptics confirmed | Feature ideas may be impossible | Do not design core experience around them; list only as Validate/Future |
 | Just Works Bluetooth pairing has no MITM protection | Security risk in shared spaces | Warn in Help/Bluetooth card; trust only chosen devices; forget clears trust; document |
 | OTA/SWUpdate service state unknown | Updates card could be fake | Show honest unavailable state unless OTA backend exists; never claim update check without it |
-| SDK replay/wake word capabilities unknown | Replay/wake features may not exist | Keep Round 1 independent; prototype SDK capability before committing |
+| Wake word accuracy on Car Thing microphones is unverified | False wakes or missed wakes | Keep wake word opt-in and off by default; expose low/default/high sensitivity and 5 s no-speech stop; validate on device |
 
 ### 12.3 Traceability matrix — every current element and control
 

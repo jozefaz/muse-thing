@@ -11,13 +11,25 @@ sim *args="--host 0.0.0.0 --port 3000":
 test:
   python3 -m unittest discover -s tests -v
 
-# Run the flasher ZIP reader and page logic tests
+# Run the flasher ZIP reader, page logic, and local server tests
 flasher-test:
-  node --test tests/flasher-zip.test.mjs tests/flasher-core.test.mjs
+  node --test tests/flasher-zip.test.mjs tests/flasher-core.test.mjs tests/flasher-server.test.mjs
+
+# Serve the web flasher on http://localhost:8000/flasher/
+flasher-serve *args="":
+  node scripts/serve-flasher.mjs {{args}}
 
 # Fetch the pinned Muse SDK, build it in a venv, run the SDK contract tests
 sdk-check:
   sh scripts/sdk-check.sh
+
+# Check the host before a kas-container build
+preflight *args="":
+  sh scripts/build-preflight.sh {{args}}
+
+# Run the device self-check (use --json for machine-readable output)
+doctor *args="":
+  python3 -m musething.doctor {{args}}
 
 # Syntax check the Python package and web app
 check:

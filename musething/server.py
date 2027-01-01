@@ -335,6 +335,33 @@ class HttpServer:
             if not ok and message:
                 result["error"] = message
             return result
+        elif action == "stop_bluetooth_scan":
+            ok, message = daemon.stop_bluetooth_scan()
+            result = {"ok": ok}
+            if not ok and message:
+                result["error"] = message
+            return result
+        elif action == "forget_bluetooth":
+            mac = normalize_mac(body.get("mac"))
+            if mac is None:
+                raise BadRequest("mac must be a Bluetooth address like AA:BB:CC:DD:EE:FF")
+            ok, message = await daemon.forget_bluetooth(mac)
+            result = {"ok": ok}
+            if not ok and message:
+                result["error"] = message
+            return result
+        elif action == "rename_bluetooth":
+            mac = normalize_mac(body.get("mac"))
+            if mac is None:
+                raise BadRequest("mac must be a Bluetooth address like AA:BB:CC:DD:EE:FF")
+            name = body.get("name")
+            if not isinstance(name, str):
+                raise BadRequest("name must be text")
+            try:
+                clean_name = daemon.rename_bluetooth(mac, name)
+            except SettingsError as exc:
+                raise BadRequest(str(exc)) from exc
+            return {"ok": True, "name": clean_name}
         elif action == "test_speaker":
             started, message = await daemon.test_speaker()
             status = daemon.snapshot()["audio"]["output"]["test"].get("status")

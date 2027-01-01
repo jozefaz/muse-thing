@@ -35,7 +35,9 @@ from musething.settings import (  # noqa: E402
 )
 from musething.system_info import (  # noqa: E402
     parse_default_route,
+    read_build_info,
     read_meminfo,
+    read_system,
 )
 from musething.daemon import describe_end_reason  # noqa: E402
 
@@ -52,11 +54,15 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(store.settings.idle_timeout_s, 90)
         self.assertEqual(store.settings.output_device, "auto")
         self.assertFalse(store.settings.mic_muted)
+        self.assertFalse(store.settings.wake_word_enabled)
+        self.assertEqual(store.settings.wake_sensitivity, "default")
 
         store.update("mic_gain_db", 6.0)
         store.update("mic_threshold", 300)
         store.update("idle_timeout_s", 180)
         store.update("output_device", "plughw:1,0")
+        store.update("wake_word_enabled", True)
+        store.update("wake_sensitivity", "high")
         mode = stat.S_IMODE(os.stat(self.path).st_mode)
         self.assertEqual(mode, 0o600)
         saved = json.loads(self.path.read_text())
@@ -67,6 +73,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(again.settings.mic_threshold, 300)
         self.assertEqual(again.settings.idle_timeout_s, 180)
         self.assertEqual(again.settings.output_device, "plughw:1,0")
+        self.assertTrue(again.settings.wake_word_enabled)
+        self.assertEqual(again.settings.wake_sensitivity, "high")
 
     def test_invalid_updates_do_not_change_state(self):
         store = SettingsStore(self.path)
@@ -77,6 +85,9 @@ class SettingsTests(unittest.TestCase):
             ("mic_threshold", 250),
             ("mic_threshold", True),
             ("idle_timeout_s", 45),
+            ("wake_word_enabled", 1),
+            ("wake_word_enabled", "true"),
+            ("wake_sensitivity", "max"),
             ("output_device", "hw:0,0; rm -rf /"),
             ("output_device", "hw:0,0"),
             ("output_volume", 55),
@@ -172,6 +183,32 @@ class SettingsTests(unittest.TestCase):
         bad = SettingsStore(self.path)
         self.assertEqual((bad.settings.volume_bluetooth, bad.settings.volume_device), (70, 70))
 
+    def test_bluetooth_alias_and_last_speaker_roundtrip(self):
+        store = SettingsStore(self.path)
+        self.assertEqual(store.settings.bluetooth_aliases, {})
+        self.assertEqual(store.settings.last_bluetooth_mac, "")
+        store.settings.bluetooth_aliases = {"aa:bb:cc:dd:ee:ff": "Desk Speaker"}
+        store.settings.last_bluetooth_mac = "AA:BB:CC:DD:EE:FF"
+        store.save()
+        again = SettingsStore(self.path)
+        self.assertEqual(again.settings.bluetooth_aliases, {"AA:BB:CC:DD:EE:FF": "Desk Speaker"})
+        self.assertEqual(again.settings.last_bluetooth_mac, "AA:BB:CC:DD:EE:FF")
+
+        self.path.write_text(json.dumps({
+            "bluetooth_aliases": {"aa:bb:cc:dd:ee:ff": "  Desk   Speaker  "},
+            "last_bluetooth_mac": " AA-BB-CC-DD-EE-FF ",
+        }))
+        normalized = SettingsStore(self.path)
+        self.assertEqual(normalized.settings.bluetooth_aliases, {"AA:BB:CC:DD:EE:FF": "Desk Speaker"})
+        self.assertEqual(normalized.settings.last_bluetooth_mac, "")
+
+        for bad_aliases in ({"bad": "Name"}, {"AA:BB:CC:DD:EE:FF": ""}, {"AA:BB:CC:DD:EE:FF": 4}, [], "", 0, None):
+            with self.subTest(bad_aliases=bad_aliases):
+                self.path.write_text(json.dumps({"bluetooth_aliases": bad_aliases, "output_device": "none"}))
+                bad = SettingsStore(self.path)
+                self.assertEqual(bad.settings.bluetooth_aliases, {})
+                self.assertEqual(bad.settings.output_device, "none")
+
     def test_bluetooth_output_setting_persists_canonical_id(self):
         store = SettingsStore(self.path)
         clean = store.update("output_device", "bt:aa:bb:cc:dd:ee:ff")
@@ -257,8 +294,43 @@ class SystemParsingTests(unittest.TestCase):
         self.assertAlmostEqual(mem["used_pct"], 60.0, places=1)
         self.assertEqual(read_meminfo("")["used_pct"], None)
 
+    def test_build_info_is_read_without_extra_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "musething-build.json"
+            self.assertEqual(read_build_info(path), {})
+            path.write_text(
+                json.dumps({
+                    "schema": 1,
+                    "source": "github-actions",
+                    "tag": "dev-image-2027-01-15",
+                    "commit": "a" * 40,
+                    "ref": "refs/heads/main",
+                    "release_set": "dev",
+                    "built_at": "2027-01-15T00:00:00Z",
+                    "workflow_run_url": "https://github.com/example/muse-thing/actions/runs/1",
+                    "secret": "must-not-leak",
+                })
+            )
+            info = read_build_info(path)
+            self.assertEqual(info["schema"], 1)
+            self.assertEqual(info["tag"], "dev-image-2027-01-15")
+            self.assertEqual(info["commit"], "a" * 40)
+            self.assertEqual(info["release_set"], "dev")
+            self.assertNotIn("secret", info)
+            path.write_text("not-json")
+            self.assertEqual(read_build_info(path), {})
+            path.write_text("[]")
+            self.assertEqual(read_build_info(path), {})
+
+    def test_system_snapshot_includes_build_dict(self):
+        system = read_system()
+        self.assertIn("build", system)
+        self.assertIsInstance(system["build"], dict)
+
     def test_end_reason_text(self):
         self.assertEqual(describe_end_reason("idle_timeout"), "Call ended after a quiet pause.")
+        self.assertEqual(describe_end_reason("no_speech"), "Call ended: no speech detected.")
+        self.assertIn("fell behind", describe_end_reason("wake_backlog"))
         self.assertEqual(describe_end_reason("user"), "Call ended.")
         self.assertIn("time limit", describe_end_reason("overall_timeout"))
         self.assertIn("Muse ended", describe_end_reason("remote_end"))

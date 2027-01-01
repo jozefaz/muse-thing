@@ -27,6 +27,13 @@
   let lastOutputSig = "";
   let legendTab = "buttons";
   let lastOverlaySeen = null;
+  let forgetConfirmMac = null;
+  let forgetConfirmTimer = null;
+  function clearForgetConfirm() {
+    forgetConfirmMac = null;
+    if (forgetConfirmTimer) clearTimeout(forgetConfirmTimer);
+    forgetConfirmTimer = null;
+  }
   const simKeys = new Map();
 
   // ------------------------------------------------------------------
@@ -86,6 +93,10 @@
     if (s === 180) return "3 min";
     if (s === 300) return "5 min";
     return s + " s";
+  }
+
+  function fmtWakeSensitivity(value) {
+    return ({ low: "Low", default: "Default", high: "High" })[value] || String(value || "Default");
   }
 
   function shortLabel(label) {
@@ -496,6 +507,31 @@
     // Conversation card
     setPill("set-timeout-pill", fmtTimeout(settings.idle_timeout_s), null);
     setText("set-idle-btn", fmtTimeout(settings.idle_timeout_s));
+    const wake = st.wake || {};
+    const wakeOn = !!settings.wake_word_enabled;
+    const wakeBtn = $("set-wake-btn");
+    if (wakeBtn) {
+      wakeBtn.setAttribute("aria-pressed", wakeOn ? "true" : "false");
+      setText(wakeBtn, wakeOn ? "On" : "Off");
+    }
+    setText("set-wake-sens-btn", fmtWakeSensitivity(settings.wake_sensitivity));
+    const wakeState = wake.state || (wakeOn ? "starting" : "off");
+    let wakeNoteText = "";
+    if (wakeOn) {
+      if (wakeState === "listening") wakeNoteText = "Listening for “Hey Muse” on this device.";
+      else if (wakeState === "muted") wakeNoteText = "Microphone is muted — unmute to use wake word.";
+      else if (wakeState === "paused") wakeNoteText = "Wake word is paused during the call.";
+      else if (wakeState === "starting") wakeNoteText = "Starting wake-word listening…";
+      else if (wakeState === "unavailable") wakeNoteText = wake.problem || "Wake word is unavailable on this image.";
+      else if (wakeState === "error") wakeNoteText = wake.problem || "Wake-word listening stopped.";
+    }
+    const wakeNote = $("set-wake-note");
+    if (wakeNote) {
+      wakeNote.hidden = !wakeNoteText;
+      if (wakeNoteText) setText(wakeNote, wakeNoteText);
+      wakeNote.classList.toggle("tone-error", wakeState === "unavailable" || wakeState === "error");
+      wakeNote.classList.toggle("tone-ok", wakeState === "listening");
+    }
 
     // Controls / hardware cards
     setText("set-input-note", st.sim
@@ -512,6 +548,8 @@
       ? "Keyboard simulation"
       : (inputDevices.length ? inputDevices.map((d) => d.name).join(", ") : "Waiting for gpio-keys and rotary"));
     setText("set-version", "v" + st.version + (sys.uptime_s ? " · up " + fmtUptime(sys.uptime_s) : ""));
+    const build = buildSummary(sys.build);
+    setText("set-build", build.detail && build.detail !== "No build time" ? build.title + " · " + build.detail : build.title);
     renderSetupHelp(st);
 
     updateTimer();
@@ -531,7 +569,7 @@
 
     if (simulated) setPill("set-bt-pill", "Simulator", "accent");
     else if (scanning) setPill("set-bt-pill", "Scanning…", "accent");
-    else if (busy) setPill("set-bt-pill", bt.action === "connect" ? "Connecting…" : (bt.action === "disconnect" ? "Disconnecting…" : "Pairing…"), "accent");
+    else if (busy) setPill("set-bt-pill", bt.action === "connect" ? "Connecting…" : (bt.action === "disconnect" ? "Disconnecting…" : (bt.action === "forget" ? "Forgetting…" : "Pairing…")), "accent");
     else if (bt.problem && !bt.available) setPill("set-bt-pill", "Unavailable", "warn");
     else if (connectedCount) setPill("set-bt-pill", "Connected", "ok");
     else if (devices.length) setPill("set-bt-pill", devices.length + (devices.length === 1 ? " found" : " found"), null);
@@ -554,8 +592,17 @@
     note.classList.toggle("tone-ok", !bt.error && !scanning && !busy && !!bt.last_message);
 
     const scanBtn = $("bt-scan-btn");
-    scanBtn.disabled = simulated || scanning || busy;
-    setText("bt-scan-text", scanning ? "Scanning…" : (busy ? "Bluetooth busy…" : (devices.length ? "Scan again" : "Scan for speakers")));
+    scanBtn.disabled = simulated || (busy && !scanning) || callActive;
+    setText("bt-scan-text", scanning ? "Stop scan" : (busy ? "Bluetooth busy…" : (devices.length ? "Scan again" : "Scan for speakers")));
+
+    const other = $("set-bt-other");
+    const otherCount = Number(bt.other_paired) || 0;
+    if (other) {
+      other.hidden = simulated || otherCount <= 0;
+      if (otherCount > 0) {
+        setText(other, "Found " + otherCount + " paired non-speaker device" + (otherCount === 1 ? "" : "s") + ". It may be phone audio, not a speaker. This list shows speakers and headphones only.");
+      }
+    }
 
     const empty = $("set-bt-empty");
     if (simulated) {
@@ -564,16 +611,20 @@
     } else if (!devices.length) {
       empty.hidden = false;
       setText(empty, scanning
-        ? "Scanning for nearby speakers…"
+        ? "Scanning for nearby speakers… Tap Stop scan to finish early."
         : "No Bluetooth audio devices yet. Put your speaker in pairing mode, then tap Scan.");
     } else {
       empty.hidden = true;
     }
 
+    if (forgetConfirmMac && (simulated || scanning || busy || callActive || !devices.some((d) => d.mac === forgetConfirmMac))) {
+      clearForgetConfirm();
+    }
     const list = $("bt-list");
     const sig = JSON.stringify({
       simulated, scanning, busy, selectedOutput, callActive, testActive: !!test.active,
-      action: bt.action, pending: bt.pending_mac,
+      action: bt.action, pending: bt.pending_mac, confirmForget: forgetConfirmMac,
+      other: otherCount,
       devices: devices.map((d) => [d.mac, d.name, d.paired, d.connected, d.id]),
     });
     if (sig === lastBluetoothSig) return;
@@ -584,6 +635,7 @@
       const pending = busy && bt.pending_mac === dev.mac;
       const pendingConnect = pending && bt.action === "connect";
       const pendingDisconnect = pending && bt.action === "disconnect";
+      const pendingForget = pending && bt.action === "forget";
       const row = document.createElement("div");
       row.className = "bt-device";
       row.dataset.mac = dev.mac || "";
@@ -597,6 +649,7 @@
       state.className = "bt-device-state";
       if (pendingConnect) state.textContent = "Connecting…";
       else if (pendingDisconnect) state.textContent = "Disconnecting…";
+      else if (pendingForget) state.textContent = "Forgetting…";
       else if (dev.connected) state.textContent = dev.id === selectedOutput ? "Connected · in use" : "Connected";
       else if (dev.paired) state.textContent = "Paired · not connected";
       else state.textContent = "Found · ready to pair";
@@ -613,11 +666,12 @@
       button.dataset.focusId = "bt-use:" + (dev.mac || "");
       if (pendingConnect) button.textContent = "Connecting…";
       else if (pendingDisconnect) button.textContent = "Disconnecting…";
+      else if (pendingForget) button.textContent = "Forgetting…";
       else if (dev.connected && dev.id === selectedOutput) button.textContent = "In use";
       else if (dev.connected) button.textContent = "Use";
       else if (dev.paired) button.textContent = "Connect";
       else button.textContent = "Pair & use";
-      button.disabled = simulated || busy || scanning || (dev.connected && dev.id === selectedOutput);
+      button.disabled = simulated || busy || scanning || callActive || pendingForget || (dev.connected && dev.id === selectedOutput);
       button.setAttribute("aria-label", button.textContent + " " + (dev.name || "Bluetooth speaker"));
       actions.appendChild(button);
 
@@ -640,9 +694,22 @@
         discBtn.dataset.action = "disconnect-bluetooth";
         discBtn.dataset.mac = dev.mac || "";
         discBtn.dataset.focusId = "bt-disconnect:" + (dev.mac || "");
-        discBtn.disabled = simulated || busy || scanning;
+        discBtn.disabled = simulated || busy || scanning || callActive || pendingForget;
         discBtn.setAttribute("aria-label", "Disconnect " + (dev.name || "Bluetooth speaker"));
         actions.appendChild(discBtn);
+      }
+      if (dev.paired) {
+        const forgetBtn = document.createElement("button");
+        forgetBtn.type = "button";
+        const confirming = forgetConfirmMac === dev.mac;
+        forgetBtn.className = "bt-use-btn bt-forget-btn" + (confirming ? " is-confirming" : "");
+        forgetBtn.textContent = pendingForget ? "Forgetting…" : (confirming ? "Confirm forget" : "Forget");
+        forgetBtn.dataset.action = "forget-bluetooth";
+        forgetBtn.dataset.mac = dev.mac || "";
+        forgetBtn.dataset.focusId = "bt-forget:" + (dev.mac || "");
+        forgetBtn.disabled = simulated || busy || scanning || callActive;
+        forgetBtn.setAttribute("aria-label", (confirming ? "Confirm forget " : "Forget ") + (dev.name || "Bluetooth speaker"));
+        actions.appendChild(forgetBtn);
       }
 
       row.appendChild(info);
@@ -650,6 +717,17 @@
       fragment.appendChild(row);
     }
     list.replaceChildren(fragment);
+  }
+
+  function buildSummary(build) {
+    const info = build || {};
+    const tag = info.tag || (info.source === "github-actions" ? "GitHub build" : "Local build");
+    const commit = info.commit ? String(info.commit).slice(0, 8) : null;
+    const built = info.built_at ? String(info.built_at).replace("T", " ").replace(/\.\d+Z$/, "Z") : null;
+    return {
+      title: [tag, commit].filter(Boolean).join(" · "),
+      detail: [built ? "built " + built : null, info.workflow_run_url ? "GitHub Actions" : null].filter(Boolean).join(" · ") || "No build time",
+    };
   }
 
   function fmtUptime(seconds) {
@@ -846,6 +924,11 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, level === "error" ? 6000 : 3800);
   }
 
+  function toggleSetting(key) {
+    if (!state) return;
+    post("/api/action", { action: "set_setting", key: key, value: !state.settings[key] });
+  }
+
   function cycleSetting(key) {
     if (!state) return;
     let values;
@@ -879,6 +962,8 @@
   async function runAction(action, button) {
     if (action === "set-tab") {
       await post("/api/action", { action: "set_tab", tab: button.dataset.tab });
+    } else if (action === "toggle-setting") {
+      toggleSetting(button.dataset.key);
     } else if (action === "cycle-setting") {
       cycleSetting(button.dataset.key);
     } else if (action === "toggle-call") {
@@ -892,7 +977,26 @@
       await post("/api/action", { action: "start_pairing", force: !!state.muse.paired });
     } else if (action === "scan-bluetooth") {
       if (!state || state.sim) return;
-      await post("/api/action", { action: "scan_bluetooth" });
+      const scanning = !!(state.bluetooth && state.bluetooth.scanning);
+      await post("/api/action", { action: scanning ? "stop_bluetooth_scan" : "scan_bluetooth" });
+    } else if (action === "forget-bluetooth") {
+      const mac = button.dataset.mac;
+      if (!state || state.sim || !mac) return;
+      if (forgetConfirmMac !== mac) {
+        clearForgetConfirm();
+        forgetConfirmMac = mac;
+        forgetConfirmTimer = setTimeout(() => {
+          clearForgetConfirm();
+          lastBluetoothSig = "";
+          if (state) renderBluetooth(state);
+        }, 3500);
+        lastBluetoothSig = "";
+        renderBluetooth(state);
+        toast("Tap Confirm forget to remove this speaker.", "info");
+        return;
+      }
+      clearForgetConfirm();
+      await post("/api/action", { action: "forget_bluetooth", mac: mac });
     } else if (action === "connect-bluetooth") {
       const mac = button.dataset.mac;
       if (!state || state.sim || !mac) return;
@@ -994,15 +1098,60 @@
         setText("qa-test-text", test.active ? "Testing speaker…" : "Test speaker");
       }
       const scanBtn = $("qa-scan");
-      scanBtn.disabled = !!st.sim || !!bt.scanning || !!bt.busy;
-      setText("qa-scan-text", bt.scanning ? "Scanning…" : (bt.busy ? "Bluetooth busy…" : "Scan for speakers"));
+      scanBtn.disabled = !!st.sim || (!!bt.busy && !bt.scanning) || !!(st.call && st.call.active);
+      setText("qa-scan-text", bt.scanning ? "Stop scan" : (bt.busy ? "Bluetooth busy…" : "Scan for speakers"));
     } else if (ov === "output") {
       renderOutputPicker(st);
+    } else if (ov === "diagnostics") {
+      renderDiagnostics(st);
     } else if (ov === "legend") {
       renderLegend();
     } else if (ov === "setup") {
       renderSetup(st);
     }
+  }
+
+  function renderDiagnostics(st) {
+    const sys = st.system || {};
+    const audio = st.audio || {};
+    const mic = audio.mic || {};
+    const output = audio.output || {};
+    const bt = st.bluetooth || {};
+    const net = st.network || {};
+    const muse = st.muse || {};
+    const input = st.input || {};
+    const test = output.test || {};
+    setText("diag-mode", st.sim ? "Simulator" : "On device");
+    setText("diag-version", "v" + st.version + (sys.uptime_s ? " · up " + fmtUptime(sys.uptime_s) : ""));
+    const build = buildSummary(sys.build);
+    setText("diag-build", build.title);
+    setText("diag-build-state", build.detail);
+    setText("diag-sys", [sys.model || "Car Thing", typeof sys.temp_c === "number" ? Math.round(sys.temp_c) + "°C" : null, typeof sys.mem_used_pct === "number" ? Math.round(sys.mem_used_pct) + "% mem" : null].filter(Boolean).join(" · "));
+    setText("diag-kernel", (sys.kernel ? "Linux " + sys.kernel : "Kernel unknown") + (sys.python ? " · Python " + sys.python : ""));
+    setText("diag-mic", st.sim ? "Simulated microphone" : [mic.kind || "mic", mic.device || "—"].join(" · "));
+    setText("diag-mic-state", (mic.available ? "Available" : "Unavailable") + (audio.muted ? " · muted" : "") + (mic.error ? " · " + mic.error : ""));
+    setText("diag-out", st.sim ? "No speaker (simulator)" : (output.label || output.resolved || "Captions only"));
+    setText("diag-out-state", ["Selected: " + ((st.settings && st.settings.output_device) || "auto"), output.volume_class ? "volume " + output.volume + "%" : "captions only", test.status && test.status !== "idle" ? "test " + test.status : null].filter(Boolean).join(" · "));
+    const btDevices = bt.devices || [];
+    const simulatedBt = !!(bt.simulated || st.sim);
+    setText("diag-bt", simulatedBt ? "Simulator" : (bt.available ? btDevices.length + " audio device" + (btDevices.length === 1 ? "" : "s") : "Unavailable"));
+    const btDetails = [bt.problem || null, bt.scanning ? "scanning" : null, bt.busy ? "busy: " + (bt.action || "working") : null, (Number(bt.other_paired) || 0) > 0 ? (Number(bt.other_paired) || 0) + " paired non-speaker device(s)" : null, bt.last_message || null].filter(Boolean).join(" · ");
+    setText("diag-bt-state", btDetails || (simulatedBt ? "Simulated Bluetooth" : (bt.available ? "Ready" : "Unavailable")));
+    setText("diag-net", networkDetail(net));
+    setText("diag-net-state", net.online === null || net.online === undefined ? "Checking" : (net.online ? "Online" : "Offline") + (net.usb ? " · USB tether" : (net.iface ? " · " + net.iface : "")));
+    setText("diag-muse", st.sim ? "Simulated backend" : (muse.available === false ? "Unavailable" : (muse.paired ? "Paired" : "Not paired")));
+    setText("diag-muse-state", [muse.problem || null, muse.node_id || null, muse.sdk_token_present === false ? "no SDK token" : null, muse.sdk_version ? "SDK " + muse.sdk_version : null].filter(Boolean).join(" · ") || "Muse status ready");
+    const wake = st.wake || {};
+    const wakeState = wake.state || "off";
+    const wakeNames = { off: "Off", starting: "Starting", listening: "Hey Muse", muted: "Muted", paused: "Paused", unavailable: "Unavailable", error: "Error" };
+    setText("diag-wake", wakeNames[wakeState] || "Off");
+    const wakeDetail = wakeState === "off"
+      ? "Enable in Settings → Conversation"
+      : [wake.problem || null, wakeState === "muted" ? "unmute the microphone" : null, "sensitivity " + fmtWakeSensitivity(wake.sensitivity), typeof wake.speech_timeout_s === "number" ? wake.speech_timeout_s + " s no-speech stop" : null].filter(Boolean).join(" · ");
+    setText("diag-wake-state", wakeDetail);
+    const devices = input.devices || [];
+    setText("diag-input", input.mode === "sim" ? "Keyboard simulation" : (devices.length ? devices.map((d) => d.name).join(", ") : "No input devices found"));
+    setText("diag-input-state", [input.held && input.held.length ? "held: " + input.held.join(", ") : null, input.last_gesture ? input.last_gesture.key + " " + input.last_gesture.gesture : null].filter(Boolean).join(" · ") || "No recent gesture");
   }
 
   function renderLegend() {
@@ -1089,8 +1238,8 @@
     const showScan = step === "speaker" && !st.sim;
     scanBtn.hidden = !showScan;
     if (showScan) {
-      scanBtn.disabled = !!(bt.scanning || bt.busy);
-      setText(scanBtn, bt.scanning ? "Scanning…" : (bt.busy ? "Bluetooth busy…" : "Scan for speakers"));
+      scanBtn.disabled = !!(bt.busy && !bt.scanning) || !!(st.call && st.call.active);
+      setText(scanBtn, bt.scanning ? "Stop scan" : (bt.busy ? "Bluetooth busy…" : "Scan for speakers"));
     }
 
     if (step === "network") {
@@ -1298,7 +1447,7 @@
     else if (output.offline_kind === "bluetooth") setText(note, "Bluetooth speaker offline — captions fallback. Pick the speaker to reconnect.");
     else if (output.offline_kind === "usb") setText(note, "USB speaker offline — captions fallback. Reconnect the DAC or pick another device.");
     else if (bt.error) setText(note, "Bluetooth error: " + bt.error);
-    else if (scanning) setText(note, "Scanning for nearby Bluetooth speakers…");
+    else if (scanning) setText(note, "Scanning for nearby Bluetooth speakers… Tap Stop scan to finish early.");
     else if (busy && bt.action === "connect") setText(note, bt.last_message || "Connecting…");
     else if (busy && bt.action === "disconnect") setText(note, bt.last_message || "Disconnecting…");
     else if (!devices.length) setText(note, "No USB or Bluetooth speakers yet. Connect a DAC, pair a Bluetooth speaker, or refresh.");
@@ -1325,8 +1474,8 @@
 
     const scanBtn = $("out-scan");
     if (scanBtn) {
-      scanBtn.disabled = !!st.sim || scanning || busy || callActive;
-      setText("out-scan-text", scanning ? "Scanning for Bluetooth speakers…" : (busy ? "Bluetooth busy…" : "Scan for Bluetooth speakers…"));
+      scanBtn.disabled = !!st.sim || (busy && !scanning) || callActive;
+      setText("out-scan-text", scanning ? "Stop scan" : (busy ? "Bluetooth busy…" : "Scan for Bluetooth speakers…"));
     }
     const refreshBtn = $("out-refresh");
     if (refreshBtn) refreshBtn.disabled = scanning || busy;

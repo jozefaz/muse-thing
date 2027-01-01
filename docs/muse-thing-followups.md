@@ -8,15 +8,15 @@ in [hardware-validation-runbook.md](hardware-validation-runbook.md).
 This batch prepared T1/T2 with a build preflight, device runbook, and doctor;
 T3 with a Diagnostics overlay and doctor; and T4 with backend, API, and UI
 support. T5-T10 have concrete plans and file targets below. The host suite
-currently passes 125 tests (9 SDK contract tests skipped).
+currently passes 150 tests (9 SDK contract tests skipped).
 
 ## Status at a glance
 
 | ID | Task | Priority | Status |
 | --- | --- | --- | --- |
-| T1 | Hardware build, flash, and bring-up validation | 1 | Prep ready; hardware run open (runbook, build-preflight) |
+| T1 | Hardware build, flash, and bring-up validation | 1 | Prep ready; hardware run open (runbook, build-preflight, release workflow) |
 | T2 | Audio and Bluetooth hardware validation | 2 | Prep ready; hardware run open (runbook, doctor) |
-| T3 | Diagnostics screen and device doctor | 3 | Prep batch complete: doctor command and overlay; device run open |
+| T3 | Diagnostics screen and device doctor | 3 | Prep batch complete: doctor command, overlay, and build identity; device run open |
 | T4 | Bluetooth extras | 4 | Prep batch complete: backend, API, and UI; device validation open |
 | T5 | Volume gaps | 5 | Planned: plan only |
 | T6 | Physical hold gestures validation and completion | 6 | Planned: validation steps in runbook; host code exists |
@@ -38,12 +38,19 @@ currently passes 125 tests (9 SDK contract tests skipped).
 - **Dependencies:** build host with Docker or Podman and `kas-container`;
   Car Thing in maskrom; USB-C data cable; UART adapter recommended; reflash path.
 - **Files/actions:** `kas/musething.yml`, `Justfile`, `scripts/build-preflight.sh`,
-  `docs/hardware-validation-runbook.md`, `docs/carthing-ecosystem.md`,
-  `meta-muse-thing/` recipes, `superbird-headroom-check`.
-- **Prep artifacts:** runbook build/flash/boot sections and
-  `scripts/build-preflight.sh`.
-- **Not possible in this workspace:** bitbake build, flashing, and serial capture
-  (no Docker/kas/bitbake, no hardware).
+  `.github/workflows/dev-image-release.yml`, `.github/workflows/ci.yml`,
+  `scripts/check-flashable-zip.mjs`, `scripts/setup-ci-runner.sh`,
+  `docs/hardware-validation-runbook.md`, `docs/release-pipeline-spec.md`,
+  `docs/carthing-ecosystem.md`, `meta-muse-thing/` recipes,
+  `superbird-headroom-check`.
+- **Prep artifacts:** runbook build/flash/boot sections,
+  `scripts/build-preflight.sh`, and the release workflow (builds `dev`, `prod`,
+  or `all`; validates FlashThing ZIPs and optional token staging; publishes
+  ZIP/OTA files with checksums, manifests, attestation, build identity, and
+  release notes; not yet run).
+- **Not possible in this workspace:** bitbake build, release workflow run,
+  attestation verification, flashing, and serial capture (no Docker/kas/bitbake,
+  no hardware).
 
 ### T2. Audio and Bluetooth hardware validation
 

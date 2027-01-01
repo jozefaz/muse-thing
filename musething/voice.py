@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 from .audio import list_playback_devices, make_output, resolve_output
 from .settings import Settings
+from .wakeword import WAKE_SPEECH_TIMEOUT_S, wake_call_options
 
 log = logging.getLogger("musething.voice")
 
@@ -416,7 +417,9 @@ class RealMuseBackend:
         # outputs.  Tests and standalone use get ALSA playback devices only.
         self._output_devices = output_devices or list_playback_devices
 
-    async def run(self, *, mic, settings: Settings, hooks: CallHooks) -> str:
+    async def run(
+        self, *, mic, settings: Settings, hooks: CallHooks, wake_input=None
+    ) -> str:
         try:
             from musegadget import __version__ as sdk_version, config, identity, muse_api
             from musegadget import server_hosts, tls
@@ -556,8 +559,7 @@ class RealMuseBackend:
                 if converted is not None:
                     hooks.emit(converted)
 
-            call = VoiceCall(
-                session,
+            call_options = dict(
                 device_id=node_id,
                 half_duplex=True,
                 mic_threshold=int(settings.mic_threshold),
@@ -565,6 +567,11 @@ class RealMuseBackend:
                 overall_timeout=float(settings.overall_timeout_s),
                 on_event=relay,
             )
+            if wake_input is not None:
+                call_options.update(
+                    wake_call_options(wake_input, WAKE_SPEECH_TIMEOUT_S)
+                )
+            call = VoiceCall(session, **call_options)
 
             async def watch_ready() -> None:
                 try:
@@ -574,8 +581,20 @@ class RealMuseBackend:
                 hooks.ready()
 
             watcher = asyncio.create_task(watch_ready(), name="musething-ready")
+            source = wake_input if wake_input is not None else mic.frames()
             try:
-                reason = await call.run(mic.frames(), output, realtime_input=True)
+                try:
+                    reason = await call.run(source, output, realtime_input=True)
+                except Exception as exc:
+                    # The SDK fails this call closed when wake-started capture
+                    # outruns admission.  Return to listening when cleanup is OK.
+                    if type(exc).__name__ != "WakeWordBacklogError":
+                        raise
+                    if getattr(call, "cleanup_cancelled", False):
+                        raise asyncio.CancelledError from None
+                    if getattr(call, "cleanup_error", None) is not None:
+                        raise
+                    return "wake_backlog"
             finally:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
@@ -612,7 +631,9 @@ class SimMuseBackend:
     name = "sim"
     sim = True
 
-    async def run(self, *, mic, settings: Settings, hooks: CallHooks) -> str:
+    async def run(
+        self, *, mic, settings: Settings, hooks: CallHooks, wake_input=None
+    ) -> str:
         await asyncio.sleep(0.7)
         hooks.ready()
         turn = 0
