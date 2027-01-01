@@ -66,9 +66,13 @@ Expected artifacts:
 
 ### 1.1 Build on Windows with WSL2
 
-Use WSL2 Ubuntu for the build. `kas-container` expects a Linux shell, bind
-mounts, and a Linux container engine; native Windows is not a good fit for the
-build. Native Windows is fine for flashing (Sections 2.3 and 2.6).
+Use WSL2 Ubuntu for the `just`/`kas-container` workflow. `kas-container`
+expects a Linux shell, bind mounts, and a Linux container engine, so it does
+not run natively on Windows. On Windows 11 you can instead use
+`.\scripts\build-windows.ps1` with Windows Podman (it runs the kas container
+directly, with no nested containers) or GitHub Actions (Section 1.3). Native
+Windows is also fine for flashing (Sections 2.3 and 2.6). These Windows scripts
+are new and have not been run on a real Windows laptop in this workspace.
 
 1. Install WSL2 and Ubuntu from an Administrator PowerShell, then reboot and
    open Ubuntu to create your Linux user:
@@ -121,6 +125,72 @@ build. Native Windows is fine for flashing (Sections 2.3 and 2.6).
    Copy it to Windows for native or browser flashing (Sections 2.3 and 2.6), or
    flash from WSL with Section 2.4.
 
+### 1.3 Build or download an image from Windows
+
+Use `scripts\build-windows.ps1` in Windows PowerShell 5.1 or newer. It has two
+methods:
+
+- `podman` (auto default when Podman is installed): pulls
+  `ghcr.io/siemens/kas/kas:5.5` and runs
+  `podman run ... kas build --target musething-dev-image kas/musething.yml`
+  with the repository mounted at `/repo` and `/work`. It does not use
+  `kas-container` or nested containers. Needs about 50 GiB free disk and
+  16 GiB RAM; `-SkipDiskCheck` overrides the disk check.
+- `github`: dispatches `.github/workflows/dev-image-release.yml` with `gh`,
+  watches the run, and downloads the flashable ZIP and `.sha256` into
+  `%USERPROFILE%\Downloads\musething`. If `gh` is missing or not logged in,
+  the script downloads the latest dev image ZIP and `.sha256` from GitHub
+  Releases, verifies the ZIP SHA-256, and saves both files in the download
+  folder. If that download fails or its checksum does not match, it opens the
+  workflow page and prints the inputs instead.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Method github -Tag dev-image-2027-01-15 -ReleaseSet dev
+powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Method podman -ReleaseSet dev
+powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Method podman -DryRun
+```
+
+Options: `-ReleaseSet dev|prod|all` (default `dev`), `-Tag` (GitHub Actions),
+`-Prerelease $false`, `-CleanBuild`, `-DryRun` (GitHub Actions: build and
+validate but skip publish; Podman: print the command only), `-Ref`,
+`-Repo owner/name`, `-DownloadDir`, `-NoWait`, and `-NoOpen`. A local build
+writes `build\tmp\deploy\images\superbird\musething-dev-image-superbird-flashthing.zip`
+and a matching `.sha256` beside it, then prints the flasher commands. The
+first local build downloads the kas image, layers, and sources and can take
+hours. On GitHub, the default `ubuntu-latest` runner has too little disk for a
+clean build; set `MUSETHING_BUILD_RUNNER` to a larger runner label.
+
+**Check the GitHub Releases fallback in Windows PowerShell 5.1.** Use a public
+repository with a published dev release. Open Windows PowerShell 5.1
+(`powershell.exe`, not `pwsh`) from the repository root, confirm
+`$PSVersionTable.PSVersion` shows 5.1, then run:
+
+```powershell
+$env:Path = (($env:Path -split ';') | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'gh.exe')) }) -join ';'
+Remove-Item Env:GITHUB_TOKEN, Env:GH_TOKEN -ErrorAction SilentlyContinue
+$testDir = Join-Path $env:TEMP 'musething-fallback-test'
+Remove-Item $testDir -Recurse -Force -ErrorAction SilentlyContinue
+powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Method github -DownloadDir $testDir -NoOpen
+```
+
+The first line removes `gh.exe` from `PATH` for this window only. The next
+line removes optional GitHub tokens so the public lookup runs without login.
+A successful run prints:
+
+- `GitHub CLI (gh) was not found. Trying GitHub Releases directly instead.`
+  (or `GitHub CLI is not logged in. Trying GitHub Releases directly instead.`)
+- `Latest dev release: <tag>`
+- `Downloaded the latest dev image from GitHub Releases:`
+- the ZIP and `.sha256` paths under `$testDir`, the SHA-256, and
+  `The ZIP SHA-256 matches the downloaded .sha256 file.`
+
+Run `Get-ChildItem $testDir` to see both files. A `404` warning means the
+repository or its dev release is not public. Remove `$testDir` when done.
+
+This script was checked with PowerShell 7 parsing and mocked `podman`/`gh`
+flows only. It has not run a real Yocto build or GitHub dispatch.
+
 ## 2. Flash the dev image and get access
 
 Flash the **dev image first** (Weston desktop, VNC, `evtest`, `amixer`, extra
@@ -161,8 +231,21 @@ reboots into device mode.
 
 ### 2.3 Flash from Windows (native PowerShell)
 
-Use this path when the image was built in WSL2 (Section 1.1) and you want to
-flash directly from Windows.
+Use this path when you want to flash directly from Windows with
+`flashthing-cli`. The automation script runs the same steps:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\flash-windows.ps1
+# or with an explicit ZIP:
+powershell -ExecutionPolicy Bypass -File .\scripts\flash-windows.ps1 -ZipPath .\build\tmp\deploy\images\superbird\musething-dev-image-superbird-flashthing.zip
+```
+
+It finds the newest image ZIP when `-ZipPath` is omitted, prints the SHA-256,
+checks an adjacent `.sha256`, waits up to 60 seconds (`-WaitSeconds`) for the
+maskrom device, and runs `flashthing-cli`. Use `-InstallCli` to run
+`cargo install flashthing-cli`, `-DryRun` to print the command without
+flashing, or `-SkipZipCheck` to skip the optional Node.js ZIP check. The
+manual steps below show what it runs and how to install the USB driver.
 
 1. Copy the dev zip from WSL to Windows. In Ubuntu:
 
@@ -314,20 +397,25 @@ no back-end server. Open it on GitHub Pages (the workflow
 **GitHub Actions**) or serve `docs/` locally:
 
 ```sh
-python3 -m http.server 8000 --directory docs
-# open http://127.0.0.1:8000/flasher/ in desktop Chrome or Edge
+node scripts/serve-flasher.mjs
+# or on Linux with Python: python3 -m http.server 8000 --directory docs
+# open http://localhost:8000/flasher/ in desktop Chrome or Edge
 ```
 
-Use an HTTPS URL or localhost. On Linux, add a udev rule for browser USB
-access. For the Windows test with a real Car Thing, follow Section 2.6.1.
+On Windows, `powershell -ExecutionPolicy Bypass -File .\scripts\start-flasher.ps1`
+starts the local server (Node.js or a built-in PowerShell server), checks for
+the maskrom device, and opens Chrome or Edge. Use an HTTPS URL or localhost.
+On Linux, add a udev rule for browser USB access. For the Windows test with a
+real Car Thing, follow Section 2.6.1.
 
 #### 2.6.1 Test the browser flasher on Windows
 
 Use a Windows laptop with desktop Chrome or Edge and a real Car Thing. Record
 the outcome in Section 2.6.2.
 
-1. **Prepare the dev image zip.** Build it on WSL2 (Section 1.1) and copy it to
-   Windows. In Ubuntu:
+1. **Prepare the dev image zip.** Build it on Windows with
+   `.\scripts\build-windows.ps1` (Section 1.3), or build it on WSL2
+   (Section 1.1) and copy it to Windows. In Ubuntu:
 
    ```sh
    cp build/tmp/deploy/images/superbird/musething-dev-image-superbird-flashthing.zip \
@@ -341,14 +429,20 @@ the outcome in Section 2.6.2.
    ```
 
 2. **Open the flasher page.** In Chrome or Edge, open the GitHub Pages site
-   from the workflow, or serve `docs/` locally from the repository root:
+   from the workflow, or start the local flasher on Windows from the
+   repository root:
 
    ```powershell
-   py -m http.server 8000 --directory docs
-   # open http://localhost:8000/flasher/
+   powershell -ExecutionPolicy Bypass -File .\scripts\start-flasher.ps1
+   # optional: add -ZipPath <path> to print that ZIP's SHA-256
    ```
 
-   Check that the status chip says **WebUSB ready**. If it says **WebUSB
+   The script prints whether the Car Thing is in maskrom mode, serves `docs/`
+   at `http://localhost:8000/flasher/` using Node.js or a built-in PowerShell
+   server, and opens Chrome or Edge. It keeps serving until you press Ctrl+C.
+   You can also run `py -m http.server 8000 --directory docs` manually, but
+   the launcher guarantees the `application/wasm` MIME type for the FlashThing
+   module. Check that the status chip says **WebUSB ready**. If it says **WebUSB
    unavailable**, use Chrome or Edge over HTTPS or localhost.
 
 3. **Select the dev zip.** Click **Select image ZIP** (or drop the zip on the

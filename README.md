@@ -141,6 +141,11 @@ meta-muse-thing/           Yocto layer: distro, musegadget + musething recipes,
                            kernel USB-audio fragment, images, packagegroups, OTA
 kas/musething.yml          kas manifest pinned to yocto-superbird
 scripts/sdk-check.sh       Builds the pinned SDK in a venv; runs contract tests
+scripts/setup-podman-runner.ps1  Windows: install Podman and start a runner container
+scripts/start-flasher.ps1  Windows: serve flasher on localhost, check device, open browser
+scripts/flash-windows.ps1  Windows: flash an image ZIP with flashthing-cli
+scripts/build-windows.ps1  Windows: build with local Podman or GitHub Actions
+scripts/serve-flasher.mjs  Local static flasher server for docs/
 Justfile                   sim, test, sdk-check, check, build, shell, flash helpers
 .github/workflows/pages.yml Publish docs/ to GitHub Pages on branch push
 docs/screenshots/          Simulator screenshots at 800×480
@@ -352,6 +357,53 @@ just build                # kas-container build kas/musething.yml
 # or directly:
 kas-container build kas/musething.yml
 ```
+
+### Windows laptop quick start
+
+Run these from the repository root in Windows PowerShell 5.1 or newer. They
+are new and were checked with PowerShell 7 mocks in this workspace, not on a
+real Windows laptop with a Car Thing.
+
+1. **Serve the web flasher and open it.** Plug in the Car Thing in maskrom
+   mode (hold presets 1 and 4 while plugging in USB) and run:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\start-flasher.ps1
+   ```
+
+   The script checks for `1b8e:c003`, serves `docs/` at
+   `http://localhost:8000/flasher/` with Node.js or a built-in PowerShell
+   server, and opens Chrome or Edge. Select a local image ZIP in the page,
+   verify its checksum, and click **Flash Car Thing**. Add `-Port 8010` for a
+   different port, `-NoOpen` to skip opening a browser, or `-ZipPath <zip>` to
+   print a ZIP path and SHA-256. Press Ctrl+C to stop the server.
+2. **Get an image ZIP if you do not have one.** Run:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+   ```
+
+   With Podman installed, auto mode runs the Siemens kas 5.5 container directly
+   (`podman run ... kas build`) with no nested containers. Without Podman it
+   uses GitHub Actions through `gh`. If `gh` is missing or not logged in, it
+   downloads the latest dev image ZIP and `.sha256` from GitHub Releases,
+   verifies the checksum, and opens the workflow page only if that download
+   fails. Use `-Method podman`, `-Method github`, `-ReleaseSet dev|prod|all`,
+   `-Tag <tag>`, `-DryRun` (print the Podman command, or skip publish on
+   GitHub), or `-CleanBuild`. A local build needs about 50 GiB free and
+   16 GiB RAM and can take hours. To verify the no-`gh` fallback in Windows
+   PowerShell 5.1, follow the short
+   [Windows fallback check](docs/hardware-validation-runbook.md#13-build-or-download-an-image-from-windows).
+3. **Flash with the command-line flasher instead.** Run:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\flash-windows.ps1
+   ```
+
+   It finds the newest ZIP in `build` or Downloads (or uses `-ZipPath`),
+   checks its SHA-256, waits up to 60 seconds for maskrom mode, and runs
+   `flashthing-cli`. Use `-InstallCli` to run `cargo install flashthing-cli`,
+   or `-DryRun` to print the command without flashing.
 
 `kas/musething.yml` pins `yocto-superbird` to
 `6c72b0afe0c461f5e14b6256d949737f32d74055` and layers `meta-muse-thing` from
