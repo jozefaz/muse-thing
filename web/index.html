@@ -20,7 +20,7 @@
       <span class="chip" id="chip-muse"><i class="dot"></i><span id="chip-muse-text">Muse</span></span>
       <span class="chip" id="chip-net"><i class="dot"></i><span id="chip-net-text">Network</span></span>
       <span class="chip" id="chip-mic"><i class="dot"></i><span id="chip-mic-text">Mic</span></span>
-      <span class="chip" id="chip-out"><i class="dot"></i><span id="chip-out-text">Output</span></span>
+      <span class="chip" id="chip-out" data-action="open-overlay" data-overlay="output" role="button" tabindex="0" aria-label="Speaker output, open output picker"><i class="dot"></i><span id="chip-out-text">Output</span></span>
       <span class="clock" id="clock" aria-label="Current time">--:--</span>
     </div>
   </header>
@@ -42,7 +42,7 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/></svg>
       <span class="rail-label">Settings</span><span class="key">4</span>
     </button>
-    <div class="rail-foot" aria-hidden="true">
+    <div class="rail-foot" role="button" tabindex="0" data-action="open-overlay" data-overlay="legend" aria-label="Open control legend">
       <span class="dial-icon"><i></i></span>
       <span>Press dial<br>to talk</span>
     </div>
@@ -95,7 +95,7 @@
           <div class="mic-row"><span class="mini-main" id="dash-mic-main">4-mic array · 16 kHz</span><span class="mini-num" id="dash-mic-db">−90 dBFS</span></div>
           <div class="meter-track thin"><div class="meter-fill"></div></div>
         </article>
-        <article class="card mini">
+        <article class="card mini action-card" id="dash-out-card" data-action="open-overlay" data-overlay="output" role="button" tabindex="0" aria-label="Speaker output, open output picker">
           <header><span class="mini-label">Speaker output</span><span class="pill" id="dash-out-pill">Captions</span></header>
           <p class="mini-main" id="dash-out-main">Live captions on screen.</p>
           <p class="mini-sub" id="dash-out-sub">Captions are always on. Pick a speaker in Settings for sound.</p>
@@ -185,7 +185,7 @@
             <div><span class="stat-label">Speaker</span><span class="fact-val" id="face-out">—</span></div>
             <div><span class="stat-label">Network</span><span class="fact-val" id="face-net">—</span></div>
           </div>
-          <div class="face-hints"><span><kbd>Dial</kbd> talk</span><span><kbd>Wheel</kbd> scroll</span><span><kbd>M</kbd> mute</span></div>
+          <div class="face-hints" role="button" tabindex="0" data-action="open-overlay" data-overlay="legend" aria-label="Open control legend"><span><kbd>Dial</kbd> talk</span><span><kbd>Wheel</kbd> scroll</span><span><kbd>M</kbd> mute</span></div>
         </div>
       </div>
     </section>
@@ -208,8 +208,8 @@
             </div>
             <p class="setting-note" id="set-pair-note" hidden></p>
             <div class="setting-actions">
-              <button class="primary-btn" id="pair-btn" type="button" data-action="pair"><span id="pair-btn-text">Pair with Muse</span></button>
-              <button class="ghost-btn" id="pair-refresh-btn" type="button" data-action="refresh">Refresh status</button>
+              <button class="primary-btn" id="pair-btn" type="button" data-action="pair" data-focus-id="pair-btn"><span id="pair-btn-text">Pair with Muse</span></button>
+              <button class="ghost-btn" id="pair-refresh-btn" type="button" data-action="refresh" data-focus-id="pair-refresh-btn">Refresh status</button>
             </div>
             <ol class="steps" id="pair-steps">
               <li>In the Muse app, open <b>Settings → Devices → Developer mode</b> and turn on <b>Allow community devices</b>.</li>
@@ -223,28 +223,41 @@
             <header><h3>Audio</h3><span class="pill" id="set-audio-pill">4 mics</span></header>
             <div class="setting-row">
               <div><span class="row-title">Microphone</span><span class="row-sub" id="set-mute-sub">Live</span></div>
-              <button class="toggle-btn" type="button" id="set-mute-btn" data-action="toggle-mute">Mute</button>
+              <button class="toggle-btn" type="button" id="set-mute-btn" data-action="toggle-mute" data-focus-id="set-mute-btn">Mute</button>
             </div>
             <div class="setting-row">
               <div><span class="row-title">Mic gain</span><span class="row-sub">For quiet voices and rooms</span></div>
-              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="mic_gain_db" id="set-gain-btn">+0 dB</button>
+              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="mic_gain_db" id="set-gain-btn" data-focus-id="set-gain-btn">+0 dB</button>
             </div>
             <div class="setting-row">
               <div><span class="row-title">Noise gate</span><span class="row-sub">Drops very quiet microphone frames</span></div>
-              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="mic_threshold" id="set-gate-btn">Open</button>
+              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="mic_threshold" id="set-gate-btn" data-focus-id="set-gate-btn">Open</button>
+            </div>
+            <div class="setting-row">
+              <div><span class="row-title">Volume</span><span class="row-sub" id="set-vol-sub">Captions only — connect a speaker</span></div>
+              <div class="vol-stepper" role="group" aria-label="Output volume">
+                <button class="step-btn" type="button" id="set-vol-down" data-action="step-volume" data-delta="-1" data-focus-id="set-vol-down" aria-label="Lower output volume">−</button>
+                <span class="vol-value" id="set-vol-val">—</span>
+                <button class="step-btn" type="button" id="set-vol-up" data-action="step-volume" data-delta="1" data-focus-id="set-vol-up" aria-label="Raise output volume">+</button>
+              </div>
             </div>
             <div class="setting-row">
               <div><span class="row-title">Speaker</span><span class="row-sub" id="set-out-sub">Auto</span></div>
-              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="output_device" id="set-out-btn">Auto</button>
+              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="output_device" id="set-out-btn" data-focus-id="set-out-btn">Auto</button>
             </div>
-            <p class="setting-note">Car Thing has no built-in speaker. Muse's replies always show as live captions on the Avatar. Use a Bluetooth speaker, a USB DAC in USB host mode, or Captions only. Captions stay as the fallback if audio fails.</p>
+            <div class="setting-actions">
+              <button class="ghost-btn" id="set-out-picker-btn" type="button" data-action="open-overlay" data-overlay="output" data-focus-id="set-out-picker-btn">Output picker</button>
+              <button class="ghost-btn" id="set-test-btn" type="button" data-action="test-speaker" data-focus-id="set-test-btn">Test speaker</button>
+            </div>
+            <p class="setting-note" id="set-out-test" hidden></p>
+            <p class="setting-note">Car Thing has no built-in speaker. Muse's replies always show as live captions on the Avatar. Volume is saved separately for Bluetooth and USB outputs. Use a Bluetooth speaker, a USB DAC in USB host mode, or Captions only. Captions stay as the fallback if audio fails.</p>
           </article>
 
           <article class="card setting-card">
             <header><h3>Conversation</h3><span class="pill" id="set-timeout-pill">90 s</span></header>
             <div class="setting-row">
               <div><span class="row-title">Quiet-call timeout</span><span class="row-sub">Ends a call after this quiet pause</span></div>
-              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="idle_timeout_s" id="set-idle-btn">90 s</button>
+              <button class="cycle-btn" type="button" data-action="cycle-setting" data-key="idle_timeout_s" id="set-idle-btn" data-focus-id="set-idle-btn">90 s</button>
             </div>
             <div class="setting-row">
               <div><span class="row-title">Mute</span><span class="row-sub">Sends silence to Muse; the mic stays on</span></div>
@@ -257,7 +270,7 @@
             <header><h3>Bluetooth speaker</h3><span class="pill" id="set-bt-pill">Not checked</span></header>
             <p class="setting-desc" id="set-bt-desc">Pair a Bluetooth speaker or headphones for Muse's audio. Captions stay on screen.</p>
             <div class="setting-actions">
-              <button class="primary-btn" id="bt-scan-btn" type="button" data-action="scan-bluetooth"><span id="bt-scan-text">Scan for speakers</span></button>
+              <button class="primary-btn" id="bt-scan-btn" type="button" data-action="scan-bluetooth" data-focus-id="bt-scan-btn"><span id="bt-scan-text">Scan for speakers</span></button>
             </div>
             <p class="setting-note" id="set-bt-note" hidden></p>
             <div class="bt-list" id="bt-list" hidden></div>
@@ -268,14 +281,26 @@
           <article class="card setting-card">
             <header><h3>Controls</h3><span class="pill">Hardware</span></header>
             <div class="controls-grid">
-              <div><span class="keys"><kbd>Dial</kbd></span><span>Start or end a conversation</span></div>
-              <div><span class="keys"><kbd>Wheel</kbd></span><span>Scroll the active screen</span></div>
-              <div><span class="keys"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd></span><span>Home · Chat · Face · Settings</span></div>
-              <div><span class="keys"><kbd>M</kbd></span><span>Mute or unmute the microphones</span></div>
-              <div><span class="keys"><kbd>Back</kbd></span><span>End a call, or return to Home</span></div>
-              <div><span class="keys"><kbd>Touch</kbd></span><span>Tap buttons and scroll lists</span></div>
+              <div><span class="keys"><kbd>Dial</kbd></span><span>Select focus, or start and end a call. Hold to talk or end</span></div>
+              <div><span class="keys"><kbd>Wheel</kbd></span><span>Scroll, or move focus in Settings and dialogs</span></div>
+              <div><span class="keys"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd></span><span>Home · Chat · Face · Settings. Hold for shortcuts</span></div>
+              <div><span class="keys"><kbd>M</kbd></span><span>Mute or unmute. Hold for temporary mute or Quick Settings</span></div>
+              <div><span class="keys"><kbd>Back</kbd></span><span>Close a dialog, end a call, or go Home. Hold for Home</span></div>
+              <div><span class="keys"><kbd>Touch</kbd></span><span>Tap buttons, scroll lists, and set focus</span></div>
             </div>
             <p class="setting-note" id="set-input-note">Wheel and buttons are read by the daemon, so the browser never double-fires them.</p>
+            <div class="setting-actions">
+              <button class="ghost-btn" id="controls-legend-btn" type="button" data-action="open-overlay" data-overlay="legend" data-focus-id="controls-legend-btn">Open control legend</button>
+            </div>
+          </article>
+
+          <article class="card setting-card">
+            <header><h3>Setup &amp; help</h3><span class="pill" id="setup-pill">Not started</span></header>
+            <p class="setting-desc" id="setup-desc">Run the guided setup for network, Muse pairing, speaker, and controls.</p>
+            <div class="setting-actions">
+              <button class="primary-btn" id="setup-start-btn" type="button" data-action="setup-start" data-focus-id="setup-start-btn">Run setup guide</button>
+              <button class="ghost-btn" id="replay-tour-btn" type="button" data-action="setup-start" data-step="tour" data-focus-id="replay-tour-btn">Replay tour</button>
+            </div>
           </article>
 
           <article class="card setting-card">
@@ -291,6 +316,184 @@
       </div>
     </section>
   </main>
+
+  <div id="overlay-layer" hidden>
+    <div class="overlay-scrim" data-action="close-overlay" aria-hidden="true"></div>
+
+    <section class="overlay-panel" id="overlay-quick-settings" data-overlay-panel="quick-settings" role="dialog" aria-modal="true" aria-labelledby="qs-title" hidden>
+      <header class="overlay-head">
+        <div><p class="eyebrow">QUICK CONTROLS</p><h2 id="qs-title">Quick Settings</h2></div>
+        <button class="ghost-btn overlay-close" id="qs-close" type="button" data-action="close-overlay" data-focus-id="qs-close">Close</button>
+      </header>
+      <div class="overlay-list">
+        <button class="overlay-row" id="qs-mute" type="button" data-action="toggle-mute" data-focus-id="qs-mute"><span>Microphone</span><b id="qs-mute-text">Mute</b></button>
+        <div class="overlay-row overlay-row-static" id="qs-volume-row">
+          <span><b>Volume</b><small id="qs-volume-note">Captions only</small></span>
+          <div class="vol-stepper" role="group" aria-label="Output volume">
+            <button class="step-btn" type="button" id="qs-vol-down" data-action="step-volume" data-delta="-1" data-focus-id="qs-vol-down" aria-label="Lower output volume">−</button>
+            <span class="vol-value" id="qs-vol-val">—</span>
+            <button class="step-btn" type="button" id="qs-vol-up" data-action="step-volume" data-delta="1" data-focus-id="qs-vol-up" aria-label="Raise output volume">+</button>
+          </div>
+        </div>
+        <button class="overlay-row" id="qs-output" type="button" data-action="cycle-setting" data-key="output_device" data-focus-id="qs-output"><span>Speaker output</span><b id="qs-output-text">Auto</b></button>
+        <button class="overlay-row" id="qs-bluetooth" type="button" data-action="set-tab" data-tab="settings" data-focus-id="qs-bluetooth"><span>Bluetooth speaker</span><b>Open</b></button>
+        <button class="overlay-row" id="qs-legend" type="button" data-action="open-overlay" data-overlay="legend" data-focus-id="qs-legend"><span>Control legend</span><b>Open</b></button>
+      </div>
+    </section>
+
+    <section class="overlay-panel" id="overlay-quick-actions" data-overlay-panel="quick-actions" role="dialog" aria-modal="true" aria-labelledby="qa-title" hidden>
+      <header class="overlay-head">
+        <div><p class="eyebrow">SHORTCUTS</p><h2 id="qa-title">Quick Actions</h2></div>
+        <button class="ghost-btn overlay-close" id="qa-close" type="button" data-action="close-overlay" data-focus-id="qa-close">Close</button>
+      </header>
+      <div class="overlay-list">
+        <button class="overlay-row" id="qa-call" type="button" data-action="toggle-call" data-focus-id="qa-call"><span>Conversation</span><b id="qa-call-text">Start conversation</b></button>
+        <button class="overlay-row" id="qa-mute" type="button" data-action="toggle-mute" data-focus-id="qa-mute"><span>Microphone</span><b id="qa-mute-text">Mute</b></button>
+        <button class="overlay-row" id="qa-test" type="button" data-action="test-speaker" data-focus-id="qa-test"><span>Speaker</span><b id="qa-test-text">Test speaker</b></button>
+        <button class="overlay-row" id="qa-scan" type="button" data-action="scan-bluetooth" data-focus-id="qa-scan"><span>Bluetooth speaker</span><b id="qa-scan-text">Scan for speakers</b></button>
+        <button class="overlay-row" id="qa-legend" type="button" data-action="open-overlay" data-overlay="legend" data-focus-id="qa-legend"><span>Control legend</span><b>Open</b></button>
+        <button class="overlay-row" id="qa-settings" type="button" data-action="set-tab" data-tab="settings" data-focus-id="qa-settings"><span>Settings</span><b>Open</b></button>
+      </div>
+    </section>
+
+    <section class="overlay-panel" id="overlay-output" data-overlay-panel="output" role="dialog" aria-modal="true" aria-labelledby="out-title" hidden>
+      <header class="overlay-head">
+        <div><p class="eyebrow">SPEAKER ROUTE</p><h2 id="out-title">Speaker output</h2></div>
+        <button class="ghost-btn overlay-close" id="out-close" type="button" data-action="close-overlay" data-focus-id="out-close">Close</button>
+      </header>
+      <p class="setting-note" id="out-note">Captions are always on. Pick where replies should play.</p>
+      <div class="overlay-list" id="out-list">
+        <button class="overlay-row" id="out-auto" type="button" data-action="choose-output" data-output="auto" data-focus-id="out-auto"><span><b>Auto</b><small>Connected speaker, then USB DAC, then card 0</small></span><em id="out-auto-state">Select</em></button>
+        <button class="overlay-row" id="out-none" type="button" data-action="choose-output" data-output="none" data-focus-id="out-none"><span><b>Captions only</b><small>No audio. Captions stay on screen.</small></span><em id="out-none-state">Select</em></button>
+        <div id="out-devices" class="overlay-devices"></div>
+        <button class="overlay-row" id="out-test" type="button" data-action="test-speaker" data-focus-id="out-test"><span><b>Test these speakers</b><small id="out-test-note">Play a 1-second chime</small></span><em id="out-test-state">Test</em></button>
+        <div class="out-actions">
+          <button class="ghost-btn" id="out-scan" type="button" data-action="scan-bluetooth" data-focus-id="out-scan"><span id="out-scan-text">Scan for Bluetooth speakers…</span></button>
+          <button class="ghost-btn" id="out-refresh" type="button" data-action="refresh-devices" data-focus-id="out-refresh">Refresh devices</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="overlay-panel overlay-legend" id="overlay-legend" data-overlay-panel="legend" role="dialog" aria-modal="true" aria-labelledby="legend-title" hidden>
+      <header class="overlay-head">
+        <div><p class="eyebrow">HELP</p><h2 id="legend-title">Control legend</h2></div>
+        <button class="ghost-btn overlay-close" id="legend-close" type="button" data-action="close-overlay" data-focus-id="legend-close">Close</button>
+      </header>
+      <div class="legend-tabs" role="tablist" aria-label="Control legend sections">
+        <button class="legend-tab" id="legend-tab-buttons" type="button" role="tab" aria-selected="true" aria-controls="legend-panel-buttons" data-action="legend-tab" data-legend-tab="buttons" data-focus-id="legend-tab-buttons">Buttons</button>
+        <button class="legend-tab" id="legend-tab-wheel" type="button" role="tab" aria-selected="false" aria-controls="legend-panel-wheel" data-action="legend-tab" data-legend-tab="wheel" data-focus-id="legend-tab-wheel">Wheel &amp; touch</button>
+        <button class="legend-tab" id="legend-tab-status" type="button" role="tab" aria-selected="false" aria-controls="legend-panel-status" data-action="legend-tab" data-legend-tab="status" data-focus-id="legend-tab-status">Status &amp; icons</button>
+      </div>
+      <div class="legend-pages">
+        <div class="legend-list scroll" id="legend-panel-buttons" data-legend-panel="buttons" role="tabpanel" aria-labelledby="legend-tab-buttons">
+          <div><dt>Dial short</dt><dd>Select the focused control in Settings or a dialog. Otherwise start or end a call.</dd></div>
+          <div><dt>Dial hold</dt><dd>Talk or end from any screen when no dialog is open. In a dialog, selects the focused control.</dd></div>
+          <div><dt>Presets short</dt><dd>1 Home · 2 Chat · 3 Face · 4 Settings. Any short preset closes an open dialog first.</dd></div>
+          <div><dt>Presets hold</dt><dd>1 Quick Actions · 2 Jump to latest reply · 3 Ambient · 4 Quick Settings.</dd></div>
+          <div><dt>Mute short</dt><dd>Mute or unmute the microphones.</dd></div>
+          <div><dt>Mute hold</dt><dd>In a call, temporary mute while held. Outside a call, open Quick Settings.</dd></div>
+          <div><dt>Back short</dt><dd>Close a dialog, end a call, or go Home.</dd></div>
+          <div><dt>Back hold</dt><dd>Go Home and keep a call active.</dd></div>
+        </div>
+        <div class="legend-list scroll" id="legend-panel-wheel" data-legend-panel="wheel" role="tabpanel" aria-labelledby="legend-tab-wheel" hidden>
+          <div><dt>Wheel</dt><dd>Scroll Home, Chat, and Face. In Settings and dialogs, move the focus ring and scroll the focused control into view.</dd></div>
+          <div><dt>Dial</dt><dd>Run the focused control. Disabled controls show a short reason.</dd></div>
+          <div><dt>Touch tap</dt><dd>Tap a control to run it, or to move the focus ring so the next Dial press repeats it.</dd></div>
+          <div><dt>Tap outside</dt><dd>Tap the dimmed area outside a dialog to close it.</dd></div>
+          <div><dt>Ambient wake</dt><dd>Any key, wheel step, or touch wakes Ambient mode. A call stays active.</dd></div>
+          <div><dt>Focus ring</dt><dd>White outline around the focused control. Turn the wheel to move it; press Dial to select.</dd></div>
+        </div>
+        <div class="legend-list scroll" id="legend-panel-status" data-legend-panel="status" role="tabpanel" aria-labelledby="legend-tab-status" hidden>
+          <div><dt><i class="legend-dot dot-ok"></i>Mint</dt><dd>Active, linked, connected, healthy.</dd></div>
+          <div><dt><i class="legend-dot dot-accent"></i>Violet</dt><dd>Pairing, scanning, simulator, or another step in progress.</dd></div>
+          <div><dt><i class="legend-dot dot-live"></i>Live</dt><dd>Microphone is live, or a reply or caption is still streaming.</dd></div>
+          <div><dt><i class="legend-dot dot-warn"></i>Coral</dt><dd>Offline, muted, failed, or needs attention. A text label always says what happened.</dd></div>
+          <div><dt><i class="legend-dot dot-neutral"></i>Neutral</dt><dd>Idle, standby, or captions only.</dd></div>
+          <div><dt>Orb face</dt><dd>Color, eyes, and mouth show idle, listening, thinking, speaking, and muted.</dd></div>
+          <div><dt>Chips</dt><dd>Muse, Network, Mic, and Output status. Tap Output to open the speaker picker.</dd></div>
+          <div><dt>Tags</dt><dd>Live, Interrupted, Final, and Error tags use text as well as color.</dd></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="overlay-panel overlay-setup" id="overlay-setup" data-overlay-panel="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title" hidden>
+      <header class="overlay-head">
+        <div><p class="eyebrow" id="setup-eyebrow">SETUP GUIDE · STEP 1 OF 6</p><h2 id="setup-title">Welcome to Muse Thing</h2></div>
+        <button class="ghost-btn overlay-close" id="setup-close" type="button" data-action="close-overlay" data-focus-id="setup-close">Close</button>
+      </header>
+      <div class="setup-progress" aria-hidden="true"><span id="setup-progress-fill"></span></div>
+      <div class="setup-body scroll">
+        <div class="setup-step" data-setup-step="welcome">
+          <p class="setting-desc">Muse Thing is a calm, voice-first Muse gadget. Captions always stay on screen, even with no speaker.</p>
+          <div class="setup-tour-grid">
+            <div><kbd>Dial</kbd><b>Talk and select</b><span>Press to start or end a call, or select the focused control.</span></div>
+            <div><kbd>1–4</kbd><b>Presets</b><span>Home, Chat, Face, Settings. Hold a preset for shortcut actions.</span></div>
+            <div><kbd>Wheel</kbd><b>Scroll and focus</b><span>Scroll lists, or move focus in Settings and dialogs.</span></div>
+            <div><kbd>Back · M</kbd><b>Back and Mute</b><span>Back returns Home. M mutes and unmutes the microphones.</span></div>
+          </div>
+          <p class="setting-note">This guide takes about two minutes. You can skip a step or close it and come back later from Settings → Setup &amp; help.</p>
+        </div>
+        <div class="setup-step" data-setup-step="network" hidden>
+          <p class="setting-desc" id="setup-network-desc">Muse calls need network access over the single USB-C port.</p>
+          <div class="setup-facts">
+            <div><span>Network</span><b id="setup-net-state">—</b></div>
+            <div><span>Interface</span><b id="setup-net-iface">—</b></div>
+            <div><span>Address</span><b id="setup-net-ip">—</b></div>
+          </div>
+          <p class="setting-note" id="setup-network-note">Device mode shares USB networking for SSH and Muse. Host mode can use a USB DAC or USB Ethernet, but USB SSH stops.</p>
+        </div>
+        <div class="setup-step" data-setup-step="token" hidden>
+          <p class="setting-desc" id="setup-token-desc">Muse uses an SDK token from gadgets.muse.ai.</p>
+          <p class="token-hint" id="setup-token-status">Checking token status…</p>
+          <code class="setup-code">musething-setup --sdk-token 'mgst_…'</code>
+          <p class="setting-note">Run that command over SSH or UART. Never show or share the token. Tap Refresh status after you save it.</p>
+        </div>
+        <div class="setup-step" data-setup-step="pairing" hidden>
+          <p class="setting-desc" id="setup-pair-desc">Pair this device with your Muse account.</p>
+          <div class="pair-window" id="setup-pair-window" hidden>
+            <div><span class="eyebrow">BLUETOOTH NAME</span><strong id="setup-pair-ble-name">MuseGadget…</strong></div>
+            <div class="pair-time"><span class="eyebrow">WINDOW OPEN</span><span id="setup-pair-countdown">5:00 left</span></div>
+          </div>
+          <p class="setting-note" id="setup-pair-note"></p>
+          <p class="setting-note">In the Muse app, open Settings → Devices → Developer mode and turn on Allow community devices. Tap Pair with Muse, then choose the name shown here.</p>
+        </div>
+        <div class="setup-step" data-setup-step="speaker" hidden>
+          <p class="setting-desc" id="setup-speaker-desc">Car Thing has no built-in speaker. Captions stay on screen; add a speaker for sound if you want.</p>
+          <div class="setup-facts">
+            <div><span>Current output</span><b id="setup-out-state">—</b></div>
+            <div><span>Bluetooth</span><b id="setup-bt-state">—</b></div>
+          </div>
+          <p class="setting-note" id="setup-bt-desc"></p>
+          <p class="setting-note">You can pick a Bluetooth speaker, a USB DAC in host mode, or Captions only. You can change this later in Settings.</p>
+        </div>
+        <div class="setup-step" data-setup-step="tour" hidden>
+          <p class="setting-desc">These are the four control groups you will use most.</p>
+          <div class="setup-tour-grid">
+            <div><kbd>Dial</kbd><b>Select and talk</b><span>Short: select the focused control, or start and end a call. Hold: talk or end from any screen.</span></div>
+            <div><kbd>Wheel</kbd><b>Scroll and focus</b><span>Scroll lists. In Settings and dialogs, move the focus ring and press Dial to select.</span></div>
+            <div><kbd>1–4</kbd><b>Presets</b><span>Short: Home, Chat, Face, Settings. Hold: Quick Actions, latest reply, Ambient, Quick Settings.</span></div>
+            <div><kbd>Back · M</kbd><b>Back and Mute</b><span>Back closes or goes Home. M toggles mute. Hold M for temporary mute or Quick Settings.</span></div>
+          </div>
+          <p class="setting-note">Open the Control legend any time from the rail dial hint, Face hints, or Settings → Controls.</p>
+        </div>
+      </div>
+      <div class="setup-actions">
+        <button class="ghost-btn" id="setup-prev" type="button" data-action="setup-prev" data-focus-id="setup-prev">Back</button>
+        <button class="ghost-btn" id="setup-skip" type="button" data-action="setup-skip" data-focus-id="setup-skip">Skip</button>
+        <span class="setup-actions-gap" aria-hidden="true"></span>
+        <button class="ghost-btn" id="setup-refresh" type="button" data-action="refresh" data-focus-id="setup-refresh" hidden>Refresh status</button>
+        <button class="ghost-btn" id="setup-pair-btn" type="button" data-action="pair" data-focus-id="setup-pair-btn" hidden>Pair with Muse</button>
+        <button class="ghost-btn" id="setup-scan-btn" type="button" data-action="scan-bluetooth" data-focus-id="setup-scan-btn" hidden>Scan for speakers</button>
+        <button class="primary-btn" id="setup-primary" type="button" data-action="setup-next" data-focus-id="setup-primary">Start setup</button>
+      </div>
+    </section>
+
+    <section class="overlay-panel overlay-ambient" id="overlay-ambient" data-overlay-panel="ambient" data-action="close-overlay" role="button" aria-label="Ambient mode. Press any button or touch to wake." hidden>
+      <div class="ambient-clock" id="ambient-clock">--:--</div>
+      <div class="ambient-date" id="ambient-date">—</div>
+      <p class="ambient-caption" id="ambient-caption">Press any button to wake.</p>
+    </section>
+  </div>
 
   <div id="boot" role="status">
     <span class="boot-orb" aria-hidden="true"></span>

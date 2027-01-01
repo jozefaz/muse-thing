@@ -70,6 +70,9 @@ class FakeBackend:
         self.trust_error: Exception | None = None
         self.connect_error: Exception | None = None
         self.connect_ignored = False
+        self.disconnect_macs: list[str] = []
+        self.disconnect_error: Exception | None = None
+        self.disconnect_ignored = False
         self.connect_gate: threading.Event | None = None
         self.connect_entered = threading.Event()
         self.stopped_discovery = False
@@ -131,6 +134,15 @@ class FakeBackend:
             device = self._find(mac)
             if device is not None and not self.connect_ignored:
                 device["connected"] = True
+
+    def disconnect(self, mac):
+        with self._lock:
+            self.disconnect_macs.append(mac)
+            if self.disconnect_error is not None:
+                raise self.disconnect_error
+            device = self._find(mac)
+            if device is not None and not self.disconnect_ignored:
+                device["connected"] = False
 
 
 async def wait_until(predicate, timeout=2.0):
@@ -222,12 +234,14 @@ class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
     def make_controller(self, backend=None, *, sim=False):
         self.changes = []
         self.connected = []
+        self.disconnected = []
         controller = BluetoothAudioController(
             asyncio.get_running_loop(),
             lambda: self.changes.append(1),
             sim=sim,
             backend=backend,
             on_connected=lambda mac, name: self.connected.append((mac, name)),
+            on_disconnected=lambda mac, name: self.disconnected.append((mac, name)),
             scan_seconds=0.01,
             connect_timeout_s=0.2,
             connect_poll_s=0.005,
@@ -410,6 +424,67 @@ class ControllerTestCase(unittest.IsolatedAsyncioTestCase):
 
         backend.list_error = BluetoothUnavailable("Bluetooth service is not running.")
         self.assertTrue(controller.connect(MAC)[0])
+        await wait_until(lambda: not controller.is_busy())
+        snapshot = controller.snapshot()
+        self.assertFalse(snapshot["available"])
+        self.assertIn("not running", snapshot["problem"])
+        self.assertIn("not running", snapshot["error"])
+
+    async def test_disconnect_updates_state_and_callback(self):
+        backend = FakeBackend([raw_device(MAC, name="Kitchen", paired=True, trusted=True, connected=True)])
+        controller = self.make_controller(backend)
+        controller.refresh()
+        await wait_until(lambda: controller.snapshot()["available"])
+        ok, message = controller.disconnect(MAC.lower())
+        self.assertEqual((ok, message), (True, None))
+        busy = controller.snapshot()
+        self.assertTrue(busy["busy"])
+        self.assertEqual((busy["action"], busy["pending_mac"]), ("disconnect", MAC))
+        self.assertTrue(controller.is_connecting())
+        await wait_until(lambda: not controller.is_busy())
+        snapshot = controller.snapshot()
+        self.assertTrue(snapshot["available"])
+        self.assertIsNone(snapshot["error"])
+        self.assertFalse(snapshot["devices"][0]["connected"])
+        self.assertIn("Disconnected from Kitchen", snapshot["last_message"])
+        self.assertEqual(self.disconnected, [(MAC, "Kitchen")])
+        self.assertEqual(backend.disconnect_macs, [MAC])
+        self.assertFalse(controller.is_connecting())
+
+    async def test_disconnect_failure_busy_and_unavailable(self):
+        controller = self.make_controller(sim=True)
+        ok, message = controller.disconnect(MAC)
+        self.assertFalse(ok)
+        self.assertIn("simulated", message)
+        self.assertFalse(controller.disconnect("bad")[0])
+
+        backend = FakeBackend([raw_device(MAC, name="Bad", paired=True, trusted=True, connected=True)])
+        controller = self.make_controller(backend)
+        self.assertEqual(controller.disconnect("bad")[0], False)
+        backend.disconnect_error = BluetoothAudioError("Disconnect refused.")
+        self.assertTrue(controller.disconnect(MAC)[0])
+        await wait_until(lambda: not controller.is_busy())
+        snapshot = controller.snapshot()
+        self.assertEqual(snapshot["error"], "Disconnect refused.")
+        self.assertEqual(self.disconnected, [])
+        self.assertTrue(snapshot["devices"][0]["connected"])
+
+        backend.disconnect_error = None
+        self.assertTrue(controller.start_scan()[0])
+        ok, message = controller.disconnect(MAC)
+        self.assertFalse(ok)
+        self.assertIn("busy", message)
+        await wait_until(lambda: not controller.is_busy())
+
+        backend.disconnect_ignored = True
+        controller.connect_timeout_s = 0.03
+        self.assertTrue(controller.disconnect(MAC)[0])
+        await wait_until(lambda: not controller.is_busy())
+        self.assertIn("did not disconnect", controller.snapshot()["error"])
+        self.assertEqual(self.disconnected, [])
+
+        backend.list_error = BluetoothUnavailable("Bluetooth service is not running.")
+        self.assertTrue(controller.disconnect(MAC)[0])
         await wait_until(lambda: not controller.is_busy())
         snapshot = controller.snapshot()
         self.assertFalse(snapshot["available"])

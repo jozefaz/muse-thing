@@ -70,12 +70,14 @@ def parse_input_events(data: bytes):
 
 def decode_input_event(ev_type: int, code: int, value: int) -> dict | None:
     """Turn one evdev event into a daemon input action, or None to ignore."""
-    if ev_type == EV_KEY and value == 1:  # press only; ignore release and repeat
+    if ev_type == EV_KEY and value in (0, 1):
+        # value 1 is key down, value 0 is key up. Repeated key-down events
+        # (value 2) are ignored so one physical press is one gesture.
         action = KEY_ACTIONS.get(code)
         if action is None:
             return None
         name, extra = action
-        event = {"type": "key", "name": name}
+        event = {"type": "key", "name": name, "phase": "down" if value == 1 else "up"}
         if extra:
             event["value"] = extra
         return event
@@ -215,6 +217,8 @@ class EvdevInput:
                     for ev_type, code, value in parse_input_events(data):
                         action = decode_input_event(ev_type, code, value)
                         if action is not None:
+                            if action.get("type") == "key":
+                                action["at"] = round(time.monotonic(), 4)
                             self._dispatch(action)
         finally:
             for path in list(self._devices):

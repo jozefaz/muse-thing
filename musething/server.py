@@ -253,6 +253,42 @@ class HttpServer:
                 daemon.set_tab(tab)
             except SettingsError as exc:
                 raise BadRequest(str(exc)) from exc
+        elif action == "open_overlay":
+            overlay = body.get("overlay")
+            if not isinstance(overlay, str):
+                raise BadRequest("overlay must be a string")
+            try:
+                daemon.open_overlay(overlay)
+            except SettingsError as exc:
+                raise BadRequest(str(exc)) from exc
+        elif action == "close_overlay":
+            daemon.close_overlay()
+        elif action == "set_focus":
+            focus_id = body.get("id")
+            if focus_id is not None and not isinstance(focus_id, str):
+                raise BadRequest("id must be a string or null")
+            try:
+                daemon.set_focus(focus_id)
+            except SettingsError as exc:
+                raise BadRequest(str(exc)) from exc
+            return {"ok": True, "id": daemon.focus}
+        elif action == "setup_start":
+            step = body.get("step")
+            if step is not None and not isinstance(step, str):
+                raise BadRequest("step must be a string")
+            try:
+                step = daemon.start_setup(step)
+            except SettingsError as exc:
+                raise BadRequest(str(exc)) from exc
+            return {"ok": True, "step": step}
+        elif action == "setup_next":
+            daemon.setup_next()
+        elif action == "setup_prev":
+            daemon.setup_prev()
+        elif action == "setup_skip":
+            daemon.setup_skip()
+        elif action == "setup_finish":
+            daemon.setup_finish()
         elif action == "set_setting":
             key = body.get("key")
             if not isinstance(key, str):
@@ -290,6 +326,24 @@ class HttpServer:
             if not ok and message:
                 result["error"] = message
             return result
+        elif action == "disconnect_bluetooth":
+            mac = normalize_mac(body.get("mac"))
+            if mac is None:
+                raise BadRequest("mac must be a Bluetooth address like AA:BB:CC:DD:EE:FF")
+            ok, message = await daemon.disconnect_bluetooth(mac)
+            result = {"ok": ok}
+            if not ok and message:
+                result["error"] = message
+            return result
+        elif action == "test_speaker":
+            started, message = await daemon.test_speaker()
+            status = daemon.snapshot()["audio"]["output"]["test"].get("status")
+            result = {"ok": True, "started": bool(started), "status": status}
+            if message:
+                result["message"] = message
+            return result
+        elif action == "refresh_devices":
+            daemon.refresh_devices()
         elif action == "refresh":
             daemon.refresh_muse_status()
             refresh = getattr(daemon.bluetooth, "refresh", None)
@@ -312,13 +366,20 @@ class HttpServer:
         if etype == "key":
             name = body.get("name")
             if name in ("select", "back", "mute"):
-                return {"type": "key", "name": name}
-            if name == "preset":
+                event = {"type": "key", "name": name}
+            elif name == "preset":
                 value = body.get("value")
                 if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 4:
                     raise BadRequest("preset value must be 1 to 4")
-                return {"type": "key", "name": "preset", "value": value}
-            raise BadRequest("unknown key name")
+                event = {"type": "key", "name": "preset", "value": value}
+            else:
+                raise BadRequest("unknown key name")
+            phase = body.get("phase")
+            if phase is not None:
+                if phase not in ("down", "up"):
+                    raise BadRequest("key phase must be down or up")
+                event["phase"] = phase
+            return event
         raise BadRequest("unknown input type")
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

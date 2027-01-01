@@ -57,10 +57,13 @@ class FakeBluetooth:
         self.connecting = connecting
         self.name = name
         self.on_connected = None
+        self.on_disconnected = None
         self.refresh_calls = 0
         self.scans = 0
         self.scan_result = (True, None)
         self.connect_calls = []
+        self.disconnect_calls = []
+        self.disconnect_result = (True, None)
 
     def snapshot(self):
         return {
@@ -103,6 +106,59 @@ class FakeBluetooth:
                 self.on_connected(mac, self.name)
         return ok, message
 
+    def disconnect(self, mac):
+        self.disconnect_calls.append(mac)
+        ok, message = self.disconnect_result
+        if ok:
+            device = next((d for d in self.devices if d["mac"] == mac), None)
+            name = self.name
+            if device is not None:
+                device["connected"] = False
+                name = device.get("name") or name
+            if self.on_disconnected is not None:
+                self.on_disconnected(mac, name)
+        return ok, message
+
+
+class FakeOutput:
+    """In-memory playback output for speaker test tests."""
+
+    def __init__(self, *, fail=False, failed_flag=False, error="Speaker unplugged."):
+        self.chunks = []
+        self.started = False
+        self.closed = False
+        self.fail = fail
+        self.failed_flag = failed_flag
+        self.error = error
+        self.failed = False
+
+    def start(self):
+        self.started = True
+        if self.failed_flag:
+            self.failed = True
+
+    def write(self, pcm):
+        if self.failed_flag:
+            self.failed = True
+            return 0
+        if self.fail:
+            self.failed = True
+            raise OSError(self.error)
+        self.chunks.append(pcm)
+        return len(pcm)
+
+    def close(self):
+        self.closed = True
+
+
+async def wait_until(predicate, timeout=1.5):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() >= deadline:
+            raise AssertionError("timed out waiting for condition")
+        await asyncio.sleep(0.005)
+
 
 def bt_device(mac="AA:BB:CC:DD:EE:FF", *, name="Kitchen Speaker", paired=True, connected=True):
     return {
@@ -131,7 +187,7 @@ async def next_message(queue, predicate, timeout=1.5):
 
 
 class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
-    async def make_daemon(self, *, sim=True, backend=None, mic=None, bluetooth=None):
+    async def make_daemon(self, *, sim=True, backend=None, mic=None, bluetooth=None, output_factory=None, long_press_s=0.75):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         daemon = MuseThingDaemon(
@@ -141,6 +197,8 @@ class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
             backend=backend,
             mic=mic,
             bluetooth=bluetooth,
+            output_factory=output_factory,
+            long_press_s=long_press_s,
         )
         await daemon.start()
         self.addAsyncCleanup(daemon.stop)
@@ -547,6 +605,571 @@ class DaemonTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(active_bluetooth.scans, 0)
         self.assertEqual(active_bluetooth.connect_calls, [])
         await active.end_call()
+
+    async def test_key_down_up_and_long_press_overlay(self):
+        daemon, _ = await self.make_daemon(backend=ManualBackend(), long_press_s=0.04)
+
+        # A short press runs on release, not on key down.
+        await daemon.handle_input({"type": "key", "name": "preset", "value": 3, "phase": "down"})
+        self.assertEqual(daemon.tab, "home")
+        self.assertEqual(daemon.snapshot()["input"]["held"], ["preset:3"])
+        await daemon.handle_input({"type": "key", "name": "preset", "value": 3, "phase": "up"})
+        snap = daemon.snapshot()
+        self.assertEqual(snap["tab"], "face")
+        self.assertEqual(snap["input"]["last_gesture"]["key"], "preset")
+        self.assertEqual(snap["input"]["last_gesture"]["value"], 3)
+        self.assertEqual(snap["input"]["last_gesture"]["gesture"], "short")
+        self.assertEqual(snap["input"]["held"], [])
+
+        # Holding Preset 4 opens Quick Settings. Release does not switch tabs.
+        await daemon.handle_input({"type": "key", "name": "preset", "value": 4, "phase": "down"})
+        self.assertIsNone(daemon.snapshot()["ui"]["overlay"])
+        await asyncio.sleep(0.07)
+        snap = daemon.snapshot()
+        self.assertEqual(snap["ui"]["overlay"], "quick-settings")
+        self.assertEqual(snap["ui"]["focus"], "qs-mute")
+        self.assertEqual(snap["input"]["held"], ["preset:4"])
+        await daemon.handle_input({"type": "key", "name": "preset", "value": 4, "phase": "up"})
+        snap = daemon.snapshot()
+        self.assertEqual(snap["ui"]["overlay"], "quick-settings")
+        self.assertEqual(snap["tab"], "face")
+        self.assertEqual(snap["input"]["last_gesture"]["gesture"], "long")
+        self.assertGreaterEqual(snap["input"]["last_gesture"]["hold_ms"], 40)
+
+        # Back short closes the overlay before returning Home.
+        await daemon.handle_input({"type": "key", "name": "back", "phase": "down"})
+        await daemon.handle_input({"type": "key", "name": "back", "phase": "up"})
+        snap = daemon.snapshot()
+        self.assertIsNone(snap["ui"]["overlay"])
+        self.assertEqual(snap["tab"], "face")
+        self.assertEqual(snap["input"]["last_gesture"]["gesture"], "short")
+
+    async def test_dial_focus_activation_and_global_long_press(self):
+        backend = ManualBackend()
+        daemon, _ = await self.make_daemon(backend=backend, long_press_s=0.04)
+        queue = daemon.hub.subscribe()
+        try:
+            # Dial selects the focused Settings control instead of toggling a call.
+            daemon.set_tab("settings")
+            daemon.set_focus("set-mute-btn")
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "down"})
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "up"})
+            activate = await next_message(queue, lambda m: m["type"] == "input" and m["action"] == "activate", 1.0)
+            self.assertEqual(activate["id"], "set-mute-btn")
+            self.assertFalse(daemon.snapshot()["call"]["active"])
+
+            # In an overlay, Dial short and long both activate the focused row.
+            daemon.open_overlay("quick-settings")
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "down"})
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "up"})
+            activate = await next_message(queue, lambda m: m["type"] == "input" and m["action"] == "activate", 1.0)
+            self.assertEqual(activate["id"], "qs-mute")
+
+            daemon.set_focus("qs-close")
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "down"})
+            await asyncio.sleep(0.07)
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "up"})
+            activate = await next_message(queue, lambda m: m["type"] == "input" and m["action"] == "activate", 1.0)
+            self.assertEqual(activate["id"], "qs-close")
+            snap = daemon.snapshot()
+            self.assertEqual(snap["input"]["last_gesture"]["gesture"], "long")
+            self.assertFalse(snap["call"]["active"])
+
+            # Outside an overlay, Dial hold is the global Talk/End shortcut.
+            daemon.close_overlay()
+            daemon.set_tab("home")
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "down"})
+            await asyncio.sleep(0.07)
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "up"})
+            await asyncio.wait_for(backend.entered.wait(), 2.0)
+            self.assertTrue(daemon.snapshot()["call"]["active"])
+            self.assertEqual(daemon.snapshot()["input"]["last_gesture"]["gesture"], "long")
+
+            # A short Dial press on Home ends the active call.
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "down"})
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "up"})
+            await asyncio.sleep(0.05)
+            snap = daemon.snapshot()
+            self.assertFalse(snap["call"]["active"])
+            self.assertEqual(snap["call"]["reason"], "user")
+        finally:
+            daemon.hub.unsubscribe(queue)
+
+    async def test_long_press_matrix_ambient_and_back(self):
+        daemon, _ = await self.make_daemon(backend=ManualBackend(), long_press_s=0.04)
+        queue = daemon.hub.subscribe()
+        try:
+            async def long_press(name, value=None):
+                event = {"type": "key", "name": name, "phase": "down"}
+                if value is not None:
+                    event["value"] = value
+                await daemon.handle_input(event)
+                await asyncio.sleep(0.07)
+                await daemon.handle_input({"type": "key", "name": name, "value": value, "phase": "up"})
+
+            await long_press("preset", 1)
+            self.assertEqual(daemon.snapshot()["ui"]["overlay"], "quick-actions")
+            self.assertEqual(daemon.snapshot()["ui"]["focus"], "qa-call")
+
+            await long_press("preset", 3)
+            self.assertEqual(daemon.snapshot()["ui"]["overlay"], "ambient")
+            self.assertIsNone(daemon.snapshot()["ui"]["focus"])
+
+            # Any wheel step wakes Ambient mode and is swallowed.
+            while not queue.empty():
+                queue.get_nowait()
+            await daemon.handle_input({"type": "wheel", "delta": 1})
+            self.assertIsNone(daemon.snapshot()["ui"]["overlay"])
+            queued = []
+            while not queue.empty():
+                queued.append(json.loads(queue.get_nowait()))
+            self.assertFalse(any(m.get("type") == "input" and m.get("action") == "wheel" for m in queued))
+
+            # Any key also wakes Ambient and is swallowed (no preset switch or mute).
+            await long_press("preset", 3)
+            self.assertEqual(daemon.snapshot()["ui"]["overlay"], "ambient")
+            await daemon.handle_input({"type": "key", "name": "preset", "value": 1, "phase": "down"})
+            await daemon.handle_input({"type": "key", "name": "preset", "value": 1, "phase": "up"})
+            self.assertIsNone(daemon.snapshot()["ui"]["overlay"])
+            self.assertEqual(daemon.tab, "home")
+            await long_press("preset", 3)
+            muted_before = daemon.snapshot()["audio"]["muted"]
+            await daemon.handle_input({"type": "key", "name": "mute", "phase": "down"})
+            await daemon.handle_input({"type": "key", "name": "mute", "phase": "up"})
+            self.assertIsNone(daemon.snapshot()["ui"]["overlay"])
+            self.assertEqual(daemon.snapshot()["audio"]["muted"], muted_before)
+
+            # Preset 2 hold closes an overlay, opens Chat, and asks for latest reply.
+            daemon.open_overlay("quick-actions")
+            await long_press("preset", 2)
+            jump = await next_message(queue, lambda m: m["type"] == "input" and m["action"] == "jump-latest", 1.0)
+            self.assertEqual(jump["action"], "jump-latest")
+            snap = daemon.snapshot()
+            self.assertEqual(snap["tab"], "chat")
+            self.assertIsNone(snap["ui"]["overlay"])
+            self.assertEqual(snap["input"]["last_gesture"]["gesture"], "long")
+
+            # Mute hold outside a call opens Quick Settings without toggling mute.
+            await long_press("mute")
+            snap = daemon.snapshot()
+            self.assertEqual(snap["ui"]["overlay"], "quick-settings")
+            self.assertFalse(snap["audio"]["muted"])
+
+            # Back hold closes the overlay and goes Home, but leaves a call active.
+            backend = ManualBackend()
+            daemon.backend = backend
+            daemon.close_overlay()
+            daemon.set_tab("settings")
+            await daemon.start_call()
+            await asyncio.wait_for(backend.entered.wait(), 2.0)
+            daemon.open_overlay("quick-settings")
+            await long_press("back")
+            snap = daemon.snapshot()
+            self.assertIsNone(snap["ui"]["overlay"])
+            self.assertEqual(snap["tab"], "home")
+            self.assertTrue(snap["call"]["active"])
+        finally:
+            daemon.hub.unsubscribe(queue)
+
+    async def test_momentary_mute_hold_during_call(self):
+        backend = ManualBackend()
+        daemon, state_dir = await self.make_daemon(backend=backend, long_press_s=0.04)
+        await daemon.start_call()
+        await asyncio.wait_for(backend.entered.wait(), 2.0)
+
+        # Holding Mute during a call mutes at once, but does not save the latch.
+        await daemon.handle_input({"type": "key", "name": "mute", "phase": "down"})
+        snap = daemon.snapshot()
+        self.assertTrue(snap["audio"]["muted"])
+        self.assertTrue(daemon.mic.muted)
+        self.assertFalse(daemon.settings.mic_muted)
+        await asyncio.sleep(0.07)
+        self.assertTrue(daemon.mic.muted)
+        await daemon.handle_input({"type": "key", "name": "mute", "phase": "up"})
+        snap = daemon.snapshot()
+        self.assertFalse(snap["audio"]["muted"])
+        self.assertFalse(daemon.settings.mic_muted)
+        self.assertFalse(SettingsStore(state_dir / "settings.json").settings.mic_muted)
+        self.assertEqual(snap["input"]["last_gesture"]["gesture"], "long")
+
+        # A short press still toggles the saved latch.
+        await daemon.handle_input({"type": "key", "name": "mute", "phase": "down"})
+        await daemon.handle_input({"type": "key", "name": "mute", "phase": "up"})
+        snap = daemon.snapshot()
+        self.assertTrue(snap["audio"]["muted"])
+        self.assertTrue(daemon.settings.mic_muted)
+        self.assertEqual(snap["input"]["last_gesture"]["gesture"], "short")
+
+        # A latched mute temporarily unmutes while held, then re-latches.
+        await daemon.handle_input({"type": "key", "name": "mute", "phase": "down"})
+        self.assertFalse(daemon.mic.muted)
+        self.assertTrue(daemon.settings.mic_muted)
+        await asyncio.sleep(0.07)
+        self.assertFalse(daemon.mic.muted)
+        await daemon.handle_input({"type": "key", "name": "mute", "phase": "up"})
+        self.assertTrue(daemon.mic.muted)
+        self.assertTrue(daemon.settings.mic_muted)
+
+        # A short press while latched unmutes and saves that state.
+        await daemon.handle_input({"type": "key", "name": "mute", "phase": "down"})
+        await daemon.handle_input({"type": "key", "name": "mute", "phase": "up"})
+        self.assertFalse(daemon.mic.muted)
+        self.assertFalse(daemon.settings.mic_muted)
+
+    async def test_overlay_and_focus_validation(self):
+        daemon, _ = await self.make_daemon()
+        # A fresh device auto-opens the setup wizard; close it first.
+        self.assertEqual(daemon.snapshot()["ui"]["overlay"], "setup")
+        self.assertEqual(daemon.snapshot()["onboarding"]["step"], "welcome")
+        daemon.close_overlay()
+        for bad in ("bogus", "", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(Exception):
+                    daemon.open_overlay(bad)
+        self.assertIsNone(daemon.snapshot()["ui"]["overlay"])
+        daemon.open_overlay("output")
+        snap = daemon.snapshot()
+        self.assertEqual(snap["ui"], {"overlay": "output", "focus": "out-auto", "stack": ["output"]})
+        for bad in ("bad focus", "x" * 81, 123):
+            with self.subTest(bad=bad):
+                with self.assertRaises(Exception):
+                    daemon.set_focus(bad)
+        daemon.set_focus("out-dev:bt:AA:BB:CC:DD:EE:FF")
+        self.assertEqual(daemon.snapshot()["ui"]["focus"], "out-dev:bt:AA:BB:CC:DD:EE:FF")
+        daemon.set_focus(None)
+        self.assertIsNone(daemon.snapshot()["ui"]["focus"])
+
+    async def test_setup_wizard_auto_open_progress_and_finish(self):
+        backend = ManualBackend()
+        daemon, state_dir = await self.make_daemon(backend=backend)
+        snap = daemon.snapshot()
+        self.assertEqual(snap["ui"]["overlay"], "setup")
+        self.assertEqual(snap["ui"]["focus"], "setup-primary")
+        ob = snap["onboarding"]
+        self.assertFalse(ob["complete"])
+        self.assertTrue(ob["active"])
+        self.assertEqual(ob["step"], "welcome")
+        self.assertEqual(ob["step_index"], 0)
+        self.assertEqual(ob["total_steps"], 6)
+        self.assertEqual(ob["steps"], ["welcome", "network", "token", "pairing", "speaker", "tour"])
+        self.assertEqual(ob["skipped_steps"], [])
+
+        # Dial selects the focused wizard button instead of starting a call.
+        queue = daemon.hub.subscribe()
+        try:
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "down"})
+            await daemon.handle_input({"type": "key", "name": "select", "phase": "up"})
+            activate = await next_message(
+                queue, lambda m: m["type"] == "input" and m["action"] == "activate", 1.0
+            )
+            self.assertEqual(activate["id"], "setup-primary")
+            self.assertFalse(daemon.snapshot()["call"]["active"])
+        finally:
+            daemon.hub.unsubscribe(queue)
+
+        daemon.setup_next()
+        self.assertEqual(daemon.snapshot()["onboarding"]["step"], "network")
+        self.assertEqual(SettingsStore(state_dir / "settings.json").settings.onboarding_step, "network")
+        daemon.setup_prev()
+        self.assertEqual(daemon.snapshot()["onboarding"]["step"], "welcome")
+        daemon.setup_prev()
+        self.assertEqual(daemon.snapshot()["onboarding"]["step"], "welcome")
+
+        daemon.setup_next()
+        daemon.setup_skip()
+        ob = daemon.snapshot()["onboarding"]
+        self.assertEqual((ob["step"], ob["skipped_steps"]), ("token", ["network"]))
+        for expected in ("pairing", "speaker", "tour"):
+            daemon.setup_next()
+            self.assertEqual(daemon.snapshot()["onboarding"]["step"], expected)
+        daemon.setup_next()
+        snap = daemon.snapshot()
+        self.assertIsNone(snap["ui"]["overlay"])
+        self.assertEqual(snap["tab"], "home")
+        ob = snap["onboarding"]
+        self.assertTrue(ob["complete"])
+        self.assertFalse(ob["active"])
+        self.assertEqual(ob["step"], "welcome")
+        self.assertEqual(ob["skipped_steps"], ["network"])
+        saved = SettingsStore(state_dir / "settings.json").settings
+        self.assertTrue(saved.onboarding_complete)
+        self.assertEqual(saved.onboarding_step, "welcome")
+        self.assertEqual(saved.onboarding_skipped, ["network"])
+
+        # Replay the tour after completion, then skip it.
+        self.assertEqual(daemon.start_setup("tour"), "tour")
+        snap = daemon.snapshot()
+        self.assertEqual(snap["ui"]["overlay"], "setup")
+        self.assertEqual(snap["ui"]["focus"], "setup-primary")
+        self.assertTrue(snap["onboarding"]["active"])
+        self.assertEqual(snap["onboarding"]["step"], "tour")
+        self.assertTrue(snap["onboarding"]["complete"])
+        daemon.setup_skip()
+        ob = daemon.snapshot()["onboarding"]
+        self.assertTrue(ob["complete"])
+        self.assertIn("tour", ob["skipped_steps"])
+        self.assertIsNone(daemon.snapshot()["ui"]["overlay"])
+        with self.assertRaises(Exception):
+            daemon.start_setup("bogus")
+
+    async def test_setup_close_resume_restart_and_explore_first(self):
+        daemon, state_dir = await self.make_daemon(backend=ManualBackend())
+        daemon.setup_next()
+        daemon.setup_next()
+        self.assertEqual(daemon.snapshot()["onboarding"]["step"], "token")
+        daemon.close_overlay()
+        snap = daemon.snapshot()
+        self.assertIsNone(snap["ui"]["overlay"])
+        self.assertFalse(snap["onboarding"]["active"])
+        self.assertEqual(snap["onboarding"]["step"], "token")
+        await daemon.stop()
+
+        # A restart resumes the saved step and opens the wizard again.
+        again = MuseThingDaemon(
+            sim=True, state_dir=state_dir, enable_probes=False, backend=ManualBackend()
+        )
+        await again.start()
+        self.addAsyncCleanup(again.stop)
+        snap = again.snapshot()
+        self.assertEqual(snap["ui"]["overlay"], "setup")
+        self.assertEqual(snap["ui"]["focus"], "setup-primary")
+        self.assertEqual(snap["onboarding"]["step"], "token")
+        self.assertFalse(snap["onboarding"]["complete"])
+
+        # "I'll explore first" closes the guide and does not auto-open it again.
+        again.setup_prev()
+        again.setup_prev()
+        self.assertEqual(again.snapshot()["onboarding"]["step"], "welcome")
+        again.setup_skip()
+        snap = again.snapshot()
+        self.assertIsNone(snap["ui"]["overlay"])
+        self.assertTrue(snap["onboarding"]["complete"])
+        self.assertEqual(snap["onboarding"]["step"], "welcome")
+        self.assertTrue(SettingsStore(state_dir / "settings.json").settings.onboarding_complete)
+
+        # Starting from Help after completion begins at welcome.
+        self.assertEqual(again.start_setup(), "welcome")
+        again.close_overlay()
+        again.open_overlay("legend")
+        snap = again.snapshot()
+        self.assertEqual(snap["ui"]["overlay"], "legend")
+        self.assertEqual(snap["ui"]["focus"], "legend-tab-buttons")
+
+    async def test_output_volume_persists_per_route_and_requires_speaker(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, connected=True)])
+        daemon, state_dir = await self.make_daemon(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        daemon._devices = [{
+            "id": "plughw:1,0", "kind": "device", "card": 1, "device": 0,
+            "label": "USB DAC (plughw:1,0)",
+        }]
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["kind"], out["volume_class"], out["volume"]), ("bluetooth", "bluetooth", 70))
+        self.assertEqual(out["volumes"], {"bluetooth": 70, "device": 70})
+
+        self.assertEqual(daemon.update_setting("output_volume", 40), 40)
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["volume_class"], out["volume"]), ("bluetooth", 40))
+        snap = daemon.snapshot()
+        self.assertEqual((snap["settings"]["volume_bluetooth"], snap["settings"]["volume_device"]), (40, 70))
+        self.assertIn(40, snap["choices"]["output_volume"])
+        saved = SettingsStore(state_dir / "settings.json").settings
+        self.assertEqual((saved.volume_bluetooth, saved.volume_device), (40, 70))
+
+        daemon.update_setting("output_device", "plughw:1,0")
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["kind"], out["volume_class"], out["volume"]), ("device", "device", 70))
+        self.assertEqual(daemon.update_setting("output_volume", 90), 90)
+        saved = SettingsStore(state_dir / "settings.json").settings
+        self.assertEqual((saved.volume_bluetooth, saved.volume_device), (40, 90))
+
+        # Each route keeps its own memory.
+        daemon.update_setting("output_device", "bt:" + mac)
+        self.assertEqual(daemon.snapshot()["audio"]["output"]["volume"], 40)
+        daemon.update_setting("output_device", "plughw:1,0")
+        self.assertEqual(daemon.snapshot()["audio"]["output"]["volume"], 90)
+
+        for bad in (55, 110, True, "50"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(Exception):
+                    daemon.update_setting("output_volume", bad)
+
+        # Captions only and simulator have no active speaker to adjust.
+        daemon.update_setting("output_device", "none")
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["volume_class"], out["volume"]), (None, None))
+        with self.assertRaises(Exception):
+            daemon.update_setting("output_volume", 50)
+        sim, _ = await self.make_daemon()
+        with self.assertRaises(Exception):
+            sim.update_setting("output_volume", 50)
+
+    async def test_output_offline_states_and_disconnect_action(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, connected=True)])
+        daemon, state_dir = await self.make_daemon(
+            sim=False, backend=ManualBackend(), mic=SimMic(), bluetooth=fake
+        )
+        daemon._devices = [{
+            "id": "plughw:1,0", "kind": "device", "card": 1, "device": 0,
+            "label": "USB DAC (plughw:1,0)",
+        }]
+        fake.on_disconnected = daemon._bluetooth_disconnected
+        daemon.update_setting("output_device", "bt:" + mac)
+        self.assertEqual(daemon.snapshot()["audio"]["output"]["kind"], "bluetooth")
+
+        queue = daemon.hub.subscribe()
+        self.assertEqual(await daemon.disconnect_bluetooth(mac.lower()), (True, None))
+        self.assertEqual(fake.disconnect_calls, [mac])
+        toast = await next_message(queue, lambda m: m["type"] == "toast", 1.0)
+        self.assertEqual(toast["level"], "info")
+        self.assertIn("Disconnected from Kitchen Speaker", toast["message"])
+        daemon.hub.unsubscribe(queue)
+
+        snap = daemon.snapshot()
+        self.assertFalse(snap["bluetooth"]["devices"][0]["connected"])
+        out = snap["audio"]["output"]
+        self.assertEqual(out["selected"], "bt:" + mac)
+        self.assertEqual(
+            (out["kind"], out["connected"], out["offline"], out["offline_kind"], out["text_only"], out["label"]),
+            ("bluetooth", False, True, "bluetooth", True, "Text only"),
+        )
+        self.assertIsNone(out["volume"])
+        self.assertIsNone(out["volume_class"])
+        self.assertEqual(SettingsStore(state_dir / "settings.json").settings.output_device, "bt:" + mac)
+        with self.assertRaises(Exception):
+            daemon.update_setting("output_volume", 50)
+
+        # Auto skips the offline Bluetooth speaker and uses the USB DAC.
+        daemon.update_setting("output_device", "auto")
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual((out["kind"], out["resolved"], out["text_only"], out["volume_class"]),
+                         ("device", "plughw:1,0", False, "device"))
+
+        # An unplugged USB DAC falls back to captions with an offline state.
+        daemon.update_setting("output_device", "plughw:1,0")
+        daemon._devices[:] = []
+        out = daemon.snapshot()["audio"]["output"]
+        self.assertEqual(
+            (out["kind"], out["connected"], out["offline"], out["offline_kind"], out["text_only"], out["label"]),
+            ("device", False, True, "usb", True, "Text only"),
+        )
+        self.assertIsNone(out["volume"])
+
+        self.assertEqual(
+            await daemon.disconnect_bluetooth("bad"),
+            (False, "That is not a valid Bluetooth address."),
+        )
+
+    async def test_speaker_test_chime_volume_failure_and_stop_on_call(self):
+        mac = "AA:BB:CC:DD:EE:FF"
+        fake = FakeBluetooth([bt_device(mac, connected=True)])
+        made = []
+        pending_outputs = []
+
+        def factory(choice):
+            out = pending_outputs.pop(0) if pending_outputs else FakeOutput()
+            made.append((choice, out))
+            return out
+
+        backend = ManualBackend()
+        daemon, _ = await self.make_daemon(
+            sim=False, backend=backend, mic=SimMic(), bluetooth=fake, output_factory=factory
+        )
+        daemon._devices = []
+        daemon.speaker_test_seconds = 0.04
+        daemon.update_setting("output_volume", 50)
+        queue = daemon.hub.subscribe()
+
+        started, message = await daemon.test_speaker()
+        self.assertEqual((started, message), (True, None))
+        playing = daemon.snapshot()["audio"]["output"]["test"]
+        self.assertTrue(playing["active"])
+        self.assertEqual((playing["status"], playing["volume"]), ("playing", 50))
+        await wait_until(lambda: daemon._speaker_test_task is None or daemon._speaker_test_task.done())
+        result = daemon.snapshot()["audio"]["output"]["test"]
+        self.assertFalse(result["active"])
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("Speaker ready on Kitchen Speaker", result["message"])
+        self.assertIn("50%", result["message"])
+        self.assertEqual(len(made), 1)
+        choice, out = made[0]
+        self.assertEqual((choice["kind"], choice["connected"]), ("bluetooth", True))
+        self.assertTrue(out.started)
+        self.assertTrue(out.closed)
+        pcm = b"".join(out.chunks)
+        self.assertEqual(len(pcm), 1920)
+        self.assertNotEqual(pcm, b"\x00" * len(pcm))
+        toast = await next_message(queue, lambda m: m["type"] == "toast" and "Speaker ready" in m["message"], 1.0)
+        self.assertEqual(toast["level"], "info")
+
+        # A raised write failure reports visibly and closes the output.
+        pending_outputs.append(FakeOutput(fail=True, error="Speaker unplugged."))
+        self.assertEqual((await daemon.test_speaker())[0], True)
+        await wait_until(lambda: daemon._speaker_test_task is None or daemon._speaker_test_task.done())
+        result = daemon.snapshot()["audio"]["output"]["test"]
+        self.assertEqual(result["status"], "error")
+        self.assertIn("Speaker test failed: Speaker unplugged.", result["message"])
+        self.assertIn("Captions stay on.", result["message"])
+        self.assertTrue(made[-1][1].closed)
+        toast = await next_message(queue, lambda m: m["type"] == "toast" and "Speaker test failed" in m["message"], 1.0)
+        self.assertEqual(toast["level"], "warn")
+
+        # ResilientOutput-style failure flags are detected too.
+        pending_outputs.append(FakeOutput(failed_flag=True, error="Audio output stopped: no device"))
+        await daemon.test_speaker()
+        await wait_until(lambda: daemon._speaker_test_task is None or daemon._speaker_test_task.done())
+        result = daemon.snapshot()["audio"]["output"]["test"]
+        self.assertEqual(result["status"], "error")
+        self.assertIn("Audio output stopped: no device", result["message"])
+        await next_message(queue, lambda m: m["type"] == "toast" and "Speaker test failed" in m["message"], 1.0)
+
+        # Captions only reports the exact reason and does not create output.
+        daemon.update_setting("output_device", "none")
+        before = len(made)
+        started, message = await daemon.test_speaker()
+        self.assertEqual((started, message), (False, "Captions only — connect a speaker."))
+        result = daemon.snapshot()["audio"]["output"]["test"]
+        self.assertEqual((result["status"], result["message"]), ("captions", "Captions only — connect a speaker."))
+        self.assertEqual(len(made), before)
+        toast = await next_message(queue, lambda m: m["type"] == "toast" and "Captions only" in m["message"], 1.0)
+        self.assertEqual(toast["level"], "info")
+
+        # An active call blocks tests, and a new call stops a running test.
+        daemon.update_setting("output_device", "bt:" + mac)
+        with mock.patch.object(daemon, "refresh_muse_status", return_value=False):
+            daemon._muse["paired"] = True
+            await daemon.start_call()
+            await asyncio.wait_for(backend.entered.wait(), 2.0)
+            started, message = await daemon.test_speaker()
+            self.assertEqual((started, message), (False, "End the conversation before testing the speaker."))
+            self.assertEqual((await daemon.disconnect_bluetooth(mac))[0], False)
+            await daemon.end_call()
+            backend.entered.clear()
+
+            daemon.speaker_test_seconds = 1.0
+            pending_outputs.append(FakeOutput())
+            self.assertEqual((await daemon.test_speaker())[0], True)
+            long_out = made[-1][1]
+            await wait_until(lambda: long_out.started)
+            # A second test is rejected while the chime is playing.
+            self.assertEqual(await daemon.test_speaker(), (False, "Speaker test is already playing."))
+            await daemon.start_call()
+            await asyncio.wait_for(backend.entered.wait(), 2.0)
+            result = daemon.snapshot()["audio"]["output"]["test"]
+            self.assertFalse(result["active"])
+            self.assertEqual(result["status"], "stopped")
+            self.assertIn("stopped for the call", result["message"])
+            self.assertTrue(long_out.closed)
+            await daemon.end_call()
+        daemon.hub.unsubscribe(queue)
+
+        sim, _ = await self.make_daemon()
+        started, message = await sim.test_speaker()
+        self.assertEqual((started, message), (False, "Captions only — connect a speaker."))
+        self.assertEqual(sim.snapshot()["audio"]["output"]["test"]["status"], "captions")
 
 
 if __name__ == "__main__":

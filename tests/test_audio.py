@@ -20,7 +20,9 @@ from musething.audio import (  # noqa: E402
     Resampler16to24,
     ResilientOutput,
     SimMic,
+    generate_test_tone,
     make_output,
+    output_volume_class,
     parse_asound_cards,
     parse_asound_pcm,
     resolve_output,
@@ -112,6 +114,45 @@ class MicPipelineTests(unittest.TestCase):
 
 
 class OutputContractTests(unittest.IsolatedAsyncioTestCase):
+    def test_generate_test_tone_length_and_volume(self):
+        import struct
+
+        full = generate_test_tone(1.0, 100)
+        self.assertEqual(len(full), 24000 * 2)
+        samples = struct.unpack("<" + "h" * (len(full) // 2), full)
+        self.assertGreater(max(samples), 5000)
+        self.assertLess(min(samples), -5000)
+        # Fade-in starts near zero; fade-out ends near zero.
+        self.assertLess(abs(samples[0]), 50)
+        self.assertLess(abs(samples[-1]), 50)
+
+        half = generate_test_tone(1.0, 50)
+        quiet = generate_test_tone(1.0, 20)
+        max_full = max(abs(v) for v in samples)
+        max_half = max(abs(v) for v in struct.unpack("<" + "h" * (len(half) // 2), half))
+        max_quiet = max(abs(v) for v in struct.unpack("<" + "h" * (len(quiet) // 2), quiet))
+        self.assertLess(max_half, max_full)
+        self.assertLess(max_quiet, max_half)
+        self.assertAlmostEqual(max_half / max_full, 0.5, places=2)
+        self.assertEqual(generate_test_tone(1.0, 0), b"\x00" * (24000 * 2))
+        self.assertEqual(len(generate_test_tone(0.04, 70)), 960 * 2)
+        # Tiny or huge durations are clamped to a safe range.
+        self.assertEqual(len(generate_test_tone(0.001, 70)), int(24000 * 0.04) * 2)
+        self.assertEqual(len(generate_test_tone(99, 70)), 24000 * 2 * 2)
+
+    def test_output_volume_class_and_offline_devices(self):
+        self.assertEqual(output_volume_class({"kind": "bluetooth", "connected": True}), "bluetooth")
+        self.assertIsNone(output_volume_class({"kind": "bluetooth", "connected": False}))
+        self.assertEqual(output_volume_class({"kind": "device", "id": "plughw:1,0"}), "device")
+        self.assertIsNone(output_volume_class({"kind": "device", "id": "plughw:1,0", "connected": False}))
+        self.assertIsNone(output_volume_class({"kind": "none"}))
+        missing = resolve_output("plughw:5,0", [])
+        self.assertEqual((missing["kind"], missing["connected"]), ("device", False))
+        self.assertIn("not detected", missing["label"])
+        unplugged = make_output(missing)
+        self.assertIsInstance(unplugged, ResilientOutput)
+        self.assertIsInstance(unplugged.inner, NullOutput)
+
     def test_null_output(self):
         out = NullOutput()
         self.assertGreaterEqual(out.queue_bytes, 2 * FRAME_BYTES)

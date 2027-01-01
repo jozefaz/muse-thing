@@ -79,6 +79,11 @@ class SettingsTests(unittest.TestCase):
             ("idle_timeout_s", 45),
             ("output_device", "hw:0,0; rm -rf /"),
             ("output_device", "hw:0,0"),
+            ("output_volume", 55),
+            ("output_volume", 110),
+            ("output_volume", True),
+            ("volume_device", 55),
+            ("volume_bluetooth", -10),
             ("unknown", 1),
         ]:
             with self.subTest(key=key, value=value):
@@ -97,6 +102,43 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(store.settings.idle_timeout_s, 30)
         self.assertFalse(hasattr(store.settings, "junk"))
 
+    def test_onboarding_settings_roundtrip_and_validation(self):
+        store = SettingsStore(self.path)
+        self.assertFalse(store.settings.onboarding_complete)
+        self.assertEqual(store.settings.onboarding_step, "welcome")
+        self.assertEqual(store.settings.onboarding_skipped, [])
+        for key in ("onboarding_complete", "onboarding_step", "onboarding_skipped"):
+            with self.subTest(key=key):
+                with self.assertRaises(SettingsError):
+                    store.update(key, True)
+        store.settings.onboarding_complete = True
+        store.settings.onboarding_step = "speaker"
+        store.settings.onboarding_skipped = ["network", "pairing"]
+        store.save()
+        again = SettingsStore(self.path)
+        self.assertTrue(again.settings.onboarding_complete)
+        self.assertEqual(again.settings.onboarding_step, "speaker")
+        self.assertEqual(again.settings.onboarding_skipped, ["network", "pairing"])
+
+        self.path.write_text(json.dumps({
+            "onboarding_complete": "yes",
+            "onboarding_step": "bogus",
+            "onboarding_skipped": ["welcome", "bogus", 3],
+        }))
+        bad = SettingsStore(self.path)
+        self.assertFalse(bad.settings.onboarding_complete)
+        self.assertEqual(bad.settings.onboarding_step, "welcome")
+        self.assertEqual(bad.settings.onboarding_skipped, [])
+        self.path.write_text(json.dumps({
+            "onboarding_complete": True,
+            "onboarding_step": "pairing",
+            "onboarding_skipped": ["token", "token"],
+        }))
+        dup = SettingsStore(self.path)
+        self.assertTrue(dup.settings.onboarding_complete)
+        self.assertEqual(dup.settings.onboarding_step, "pairing")
+        self.assertEqual(dup.settings.onboarding_skipped, ["token"])
+
     def test_validate_setting_returns_normalized(self):
         self.assertEqual(validate_setting("mic_gain_db", 6), 6.0)
         self.assertIsInstance(validate_setting("mic_gain_db", 6), float)
@@ -106,6 +148,29 @@ class SettingsTests(unittest.TestCase):
             validate_setting("output_device", " bt:aa:bb:cc:dd:ee:ff "),
             "bt:AA:BB:CC:DD:EE:FF",
         )
+        for key in ("output_volume", "volume_bluetooth", "volume_device"):
+            self.assertEqual(validate_setting(key, 0), 0)
+            self.assertEqual(validate_setting(key, 100), 100)
+            with self.assertRaises(SettingsError):
+                validate_setting(key, 65)
+
+    def test_volume_settings_roundtrip_and_validation(self):
+        store = SettingsStore(self.path)
+        self.assertEqual(store.settings.volume_bluetooth, 70)
+        self.assertEqual(store.settings.volume_device, 70)
+        store.update("volume_bluetooth", 40)
+        store.update("volume_device", 90)
+        saved = json.loads(self.path.read_text())
+        self.assertEqual((saved["volume_bluetooth"], saved["volume_device"]), (40, 90))
+        again = SettingsStore(self.path)
+        self.assertEqual((again.settings.volume_bluetooth, again.settings.volume_device), (40, 90))
+
+        self.path.write_text(json.dumps({
+            "volume_bluetooth": 55,
+            "volume_device": "loud",
+        }))
+        bad = SettingsStore(self.path)
+        self.assertEqual((bad.settings.volume_bluetooth, bad.settings.volume_device), (70, 70))
 
     def test_bluetooth_output_setting_persists_canonical_id(self):
         store = SettingsStore(self.path)
@@ -133,16 +198,18 @@ class SettingsTests(unittest.TestCase):
 
 
 class InputTests(unittest.TestCase):
-    def test_key_mapping(self):
-        self.assertEqual(decode_input_event(EV_KEY, KEY_1, 1), {"type": "key", "name": "preset", "value": 1})
-        self.assertEqual(decode_input_event(EV_KEY, KEY_4, 1), {"type": "key", "name": "preset", "value": 4})
-        self.assertEqual(decode_input_event(EV_KEY, KEY_ENTER, 1), {"type": "key", "name": "select"})
-        self.assertEqual(decode_input_event(EV_KEY, KEY_ESC, 1), {"type": "key", "name": "back"})
-        self.assertEqual(decode_input_event(EV_KEY, KEY_M, 1), {"type": "key", "name": "mute"})
+    def test_key_mapping_down_and_up(self):
+        self.assertEqual(decode_input_event(EV_KEY, KEY_1, 1), {"type": "key", "name": "preset", "value": 1, "phase": "down"})
+        self.assertEqual(decode_input_event(EV_KEY, KEY_4, 1), {"type": "key", "name": "preset", "value": 4, "phase": "down"})
+        self.assertEqual(decode_input_event(EV_KEY, KEY_ENTER, 1), {"type": "key", "name": "select", "phase": "down"})
+        self.assertEqual(decode_input_event(EV_KEY, KEY_ESC, 1), {"type": "key", "name": "back", "phase": "down"})
+        self.assertEqual(decode_input_event(EV_KEY, KEY_M, 1), {"type": "key", "name": "mute", "phase": "down"})
+        self.assertEqual(decode_input_event(EV_KEY, KEY_ENTER, 0), {"type": "key", "name": "select", "phase": "up"})
+        self.assertEqual(decode_input_event(EV_KEY, KEY_1, 0), {"type": "key", "name": "preset", "value": 1, "phase": "up"})
 
-    def test_release_repeat_and_unknown_are_ignored(self):
-        self.assertIsNone(decode_input_event(EV_KEY, KEY_ENTER, 0))
+    def test_repeat_and_unknown_are_ignored(self):
         self.assertIsNone(decode_input_event(EV_KEY, KEY_ENTER, 2))
+        self.assertIsNone(decode_input_event(EV_KEY, KEY_1, 2))
         self.assertIsNone(decode_input_event(EV_KEY, 999, 1))
         self.assertIsNone(decode_input_event(EV_REL, 8, 1))  # REL_WHEEL is not the horizontal wheel
         self.assertIsNone(decode_input_event(EV_REL, REL_HWHEEL, 0))
@@ -160,6 +227,7 @@ class InputTests(unittest.TestCase):
         events = list(parse_input_events(raw))
         self.assertEqual(len(events), 3)
         self.assertEqual(events[0][1:], (KEY_1, 1))
+        self.assertEqual(decode_input_event(*events[1]), {"type": "key", "name": "preset", "value": 1, "phase": "up"})
         self.assertEqual(decode_input_event(*events[2]), {"type": "wheel", "delta": -1})
         # A partial trailing event is ignored.
         self.assertEqual(list(parse_input_events(raw[:-1])), events[:2])

@@ -9,7 +9,18 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .audio import AlsaMic, MicError, SimMic, list_playback_devices, resolve_output
+from .audio import (
+    FRAME_BYTES,
+    FRAME_SECONDS,
+    AlsaMic,
+    MicError,
+    SimMic,
+    generate_test_tone,
+    list_playback_devices,
+    make_output,
+    output_volume_class,
+    resolve_output,
+)
 from .bluetooth_audio import (
     BluetoothAudioController,
     bluetooth_output_id,
@@ -18,7 +29,14 @@ from .bluetooth_audio import (
     normalize_mac,
 )
 from .input import EvdevInput
-from .settings import CHOICES, TABS, SettingsError, SettingsStore
+from .settings import (
+    CHOICES,
+    ONBOARDING_STEPS,
+    TABS,
+    SettingsError,
+    SettingsStore,
+    validate_setting,
+)
 from .system_info import NetworkMonitor, read_system
 from .voice import (
     AudioChunk,
@@ -40,6 +58,17 @@ from .voice import (
 log = logging.getLogger("musething.daemon")
 
 MAX_TRANSCRIPT = 80
+LONG_PRESS_S = 0.75
+
+OVERLAY_DEFAULTS = {
+    "quick-settings": "qs-mute",
+    "quick-actions": "qa-call",
+    "output": "out-auto",
+    "legend": "legend-tab-buttons",
+    "setup": "setup-primary",
+    "ambient": None,
+}
+CALL_FOCUS_IDS = {"set-mute-btn", "set-out-btn"}
 
 _PHASE_LABELS = {
     "idle": "idle",
@@ -111,6 +140,8 @@ class MuseThingDaemon:
         backend=None,
         mic=None,
         bluetooth=None,
+        output_factory=None,
+        long_press_s: float = LONG_PRESS_S,
     ) -> None:
         self.sim = bool(sim)
         self.state_dir = Path(state_dir)
@@ -122,11 +153,13 @@ class MuseThingDaemon:
         self.settings = self.store.settings
 
         self._devices: list[dict] = []
+        self._output_factory = output_factory or make_output
         self.bluetooth = bluetooth if bluetooth is not None else BluetoothAudioController(
             self.loop,
             self._bluetooth_changed,
             sim=self.sim,
             on_connected=self._bluetooth_connected,
+            on_disconnected=self._bluetooth_disconnected,
         )
         if self.sim:
             self.mic = mic if mic is not None else SimMic()
@@ -147,6 +180,12 @@ class MuseThingDaemon:
 
         self.hub = Hub()
         self.tab = "home"
+        self.overlay: str | None = None
+        self.focus: str | None = None
+        self.long_press_s = max(0.01, float(long_press_s))
+        self._keys_down: dict[str, dict] = {}
+        self._key_timers: dict[str, asyncio.Task] = {}
+        self._last_gesture: dict | None = None
         self.transcript: list[dict] = []
         self._next_entry_id = 1
         self._bubbles: dict[str, dict] = {}
@@ -167,6 +206,17 @@ class MuseThingDaemon:
         self._last_phase = "idle"
         self._last_meter_key = None
         self._output_error: str | None = None
+        self.speaker_test_seconds = 1.0
+        self._speaker_test = {
+            "active": False,
+            "status": "idle",
+            "message": "",
+            "route": None,
+            "volume": None,
+            "at": None,
+        }
+        self._speaker_test_task: asyncio.Task | None = None
+        self._speaker_test_gen = 0
 
         self._muse = read_muse_status(self.sim)
         self.pairing = PairingController(self.loop, self._pairing_changed, sim=self.sim)
@@ -203,8 +253,16 @@ class MuseThingDaemon:
             self._input = EvdevInput(self._on_input_event, self.loop)
             self._input.start()
         self._ticker_task = asyncio.create_task(self._ticker(), name="musething-ticker")
+        if not self.settings.onboarding_complete and self.overlay is None:
+            self.open_overlay("setup")
 
     async def stop(self) -> None:
+        for task in list(self._key_timers.values()):
+            task.cancel()
+        if self._key_timers:
+            await asyncio.gather(*list(self._key_timers.values()), return_exceptions=True)
+        self._key_timers.clear()
+        self._keys_down.clear()
         if self._ticker_task is not None:
             self._ticker_task.cancel()
             try:
@@ -212,6 +270,7 @@ class MuseThingDaemon:
             except asyncio.CancelledError:
                 pass
             self._ticker_task = None
+        await self._stop_speaker_test("Speaker test stopped.")
         if self._active:
             await self.end_call("user")
         for task in list(self._bg):
@@ -277,6 +336,7 @@ class MuseThingDaemon:
         self.publish_state()
 
     def _bluetooth_connected(self, mac: str, name: str) -> None:
+        self._cancel_speaker_test()
         try:
             self.store.update("output_device", bluetooth_output_id(mac))
         except Exception as exc:
@@ -285,6 +345,20 @@ class MuseThingDaemon:
             return
         self.toast(f"Connected to {name}. Replies play on the speaker and stay as captions.")
         self.publish_state()
+
+    def _bluetooth_disconnected(self, mac: str, name: str) -> None:
+        self._cancel_speaker_test()
+        self.toast(f"Disconnected from {name}. Captions stay on.")
+        self.publish_state()
+
+    def _volume_setting_for(self, choice: dict) -> tuple[str | None, str | None, int | None]:
+        """Return the saved-volume key, route class, and active volume."""
+        volume_class = output_volume_class(choice)
+        if volume_class == "bluetooth":
+            return "volume_bluetooth", volume_class, int(self.settings.volume_bluetooth)
+        if volume_class == "device":
+            return "volume_device", volume_class, int(self.settings.volume_device)
+        return None, None, None
 
     def publish_state(self) -> None:
         self.hub.publish({"type": "state", "state": self.snapshot()})
@@ -467,6 +541,8 @@ class MuseThingDaemon:
     async def start_call(self) -> None:
         if self._active:
             return
+        if self._speaker_test_task is not None and not self._speaker_test_task.done():
+            await self._stop_speaker_test("Speaker test stopped for the call.")
         if self.pairing.is_open() or self.pairing.is_busy():
             self._fail_preflight("Pairing is open. Finish pairing first.", "pairing_busy")
             return
@@ -659,9 +735,144 @@ class MuseThingDaemon:
     def set_tab(self, tab: str) -> None:
         if tab not in TABS:
             raise SettingsError("unknown tab")
-        if tab == self.tab:
+        changed = False
+        if self.overlay is not None:
+            self.overlay = None
+            self.focus = None
+            changed = True
+        if tab != self.tab:
+            self.tab = tab
+            changed = True
+        if changed:
+            self.publish_state()
+
+    def open_overlay(self, kind: str) -> None:
+        if kind not in OVERLAY_DEFAULTS:
+            raise SettingsError("unknown overlay")
+        self.overlay = kind
+        self.focus = OVERLAY_DEFAULTS[kind]
+        self.publish_state()
+
+    def close_overlay(self) -> None:
+        if self.overlay is None:
             return
-        self.tab = tab
+        self.overlay = None
+        self.focus = None
+        self.publish_state()
+
+    def set_focus(self, focus_id: str | None) -> None:
+        if focus_id is None:
+            self.focus = None
+            return
+        if not isinstance(focus_id, str) or not 1 <= len(focus_id) <= 80:
+            raise SettingsError("invalid focus id")
+        allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:_.-"
+        if any(ch not in allowed for ch in focus_id):
+            raise SettingsError("invalid focus id")
+        self.focus = focus_id
+
+    def _save_settings(self) -> bool:
+        try:
+            self.store.save()
+            return True
+        except OSError as exc:
+            log.warning("could not save settings: %s", exc)
+            self.toast("Could not save setup progress.", "warn")
+            return False
+
+    def _setup_step(self) -> str:
+        step = self.settings.onboarding_step
+        return step if step in ONBOARDING_STEPS else "welcome"
+
+    def _onboarding_snapshot(self) -> dict:
+        step = self._setup_step()
+        return {
+            "complete": bool(self.settings.onboarding_complete),
+            "step": step,
+            "step_index": ONBOARDING_STEPS.index(step),
+            "steps": list(ONBOARDING_STEPS),
+            "total_steps": len(ONBOARDING_STEPS),
+            "skipped_steps": list(self.settings.onboarding_skipped),
+            "active": self.overlay == "setup",
+        }
+
+    def _set_setup_step(self, step: str) -> None:
+        if step not in ONBOARDING_STEPS:
+            raise SettingsError("unknown setup step")
+        self.settings.onboarding_step = step
+        self._save_settings()
+        self.publish_state()
+
+    def start_setup(self, step: str | None = None) -> str:
+        if step is not None and step not in ONBOARDING_STEPS:
+            raise SettingsError("unknown setup step")
+        if step is not None:
+            target = step
+        elif self.settings.onboarding_complete:
+            target = "welcome"
+        else:
+            target = self._setup_step()
+        self.settings.onboarding_step = target
+        self._save_settings()
+        self.overlay = "setup"
+        self.focus = OVERLAY_DEFAULTS["setup"]
+        self.publish_state()
+        return target
+
+    def setup_next(self) -> None:
+        current = self._setup_step()
+        if current == "tour":
+            self.setup_finish()
+            return
+        index = ONBOARDING_STEPS.index(current)
+        self._set_setup_step(ONBOARDING_STEPS[index + 1])
+
+    def setup_prev(self) -> None:
+        index = ONBOARDING_STEPS.index(self._setup_step())
+        if index == 0:
+            return
+        self._set_setup_step(ONBOARDING_STEPS[index - 1])
+
+    def _finish_setup(self, skipped: str | None = None) -> None:
+        if skipped and skipped not in self.settings.onboarding_skipped:
+            self.settings.onboarding_skipped.append(skipped)
+        self.settings.onboarding_complete = True
+        self.settings.onboarding_step = "welcome"
+        self._save_settings()
+        self.overlay = None
+        self.focus = None
+        self.tab = "home"
+        self.publish_state()
+        self.toast("Setup complete. Replay the tour from Setup & help in Settings.")
+
+    def setup_skip(self) -> None:
+        current = self._setup_step()
+        if current == "welcome":
+            # "I'll explore first": close the guide and do not auto-open it again.
+            self.settings.onboarding_complete = True
+            self.settings.onboarding_step = "welcome"
+            self._save_settings()
+            self.overlay = None
+            self.focus = None
+            self.tab = "home"
+            self.publish_state()
+            self.toast("Setup guide closed. Run it any time from Setup & help in Settings.")
+            return
+        if current == "tour":
+            self._finish_setup(skipped="tour")
+            return
+        if current not in self.settings.onboarding_skipped:
+            self.settings.onboarding_skipped.append(current)
+        next_step = ONBOARDING_STEPS[ONBOARDING_STEPS.index(current) + 1]
+        self._set_setup_step(next_step)
+
+    def setup_finish(self) -> None:
+        self._finish_setup()
+
+    def _apply_transient_mute(self, muted: bool) -> None:
+        """Change live mute for a hold gesture without touching saved settings."""
+        self.mic.muted = bool(muted)
+        self._publish_meter(force=True)
         self.publish_state()
 
     def set_mute(self, muted: bool) -> None:
@@ -680,19 +891,38 @@ class MuseThingDaemon:
         self.set_mute(not self.mic.muted)
 
     def update_setting(self, key: str, value: object) -> object:
+        if key == "output_volume":
+            clean_volume = validate_setting("output_volume", value)
+            choice = (
+                {"kind": "sim"}
+                if self.sim
+                else resolve_output(self.settings.output_device, self._output_devices())
+            )
+            setting_key, _volume_class, _volume = self._volume_setting_for(choice)
+            if setting_key is None:
+                raise SettingsError("Connect a speaker before changing the volume.")
+            clean = self.store.update(setting_key, clean_volume)
+            self.publish_state()
+            return clean
         clean = self.store.update(key, value)
         if key == "mic_gain_db":
             self.mic.set_gain_db(float(clean))
-        if key == "output_device" and not self.sim and is_bluetooth_output(clean):
-            mac = mac_from_output_id(clean)
-            connected = any(
-                device.get("mac") == mac and device.get("connected")
-                for device in self.bluetooth.snapshot().get("devices", [])
-            )
-            if mac is not None and not connected:
-                ok, message = self.bluetooth.connect(mac)
-                if not ok and message:
-                    self.toast(message, "warn")
+        if key == "output_device":
+            self._output_error = None
+            self._cancel_speaker_test("Speaker test stopped.")
+            if not self.sim and is_bluetooth_output(clean):
+                mac = mac_from_output_id(clean)
+                connected = any(
+                    device.get("mac") == mac and device.get("connected")
+                    for device in self.bluetooth.snapshot().get("devices", [])
+                )
+                if mac is not None and not connected:
+                    if self._active:
+                        self.toast("End the conversation before connecting a Bluetooth speaker.", "warn")
+                    else:
+                        ok, message = self.bluetooth.connect(mac)
+                        if not ok and message:
+                            self.toast(message, "warn")
         self.publish_state()
         return clean
 
@@ -734,11 +964,205 @@ class MuseThingDaemon:
             message = "Muse pairing is open. Finish pairing first."
             self.toast(message, "warn")
             return False, message
+        await self._stop_speaker_test("Speaker test stopped.")
         ok, message = self.bluetooth.connect(clean)
         if not ok and message:
             self.toast(message, "warn")
         self.publish_state()
         return ok, message
+
+    async def disconnect_bluetooth(self, mac: object) -> tuple[bool, str | None]:
+        clean = normalize_mac(mac)
+        if clean is None:
+            return False, "That is not a valid Bluetooth address."
+        if self._active:
+            message = "End the conversation before changing Bluetooth audio."
+            self.toast(message, "warn")
+            return False, message
+        if self.pairing.is_open() or self.pairing.is_busy():
+            message = "Muse pairing is open. Finish pairing first."
+            self.toast(message, "warn")
+            return False, message
+        await self._stop_speaker_test("Speaker test stopped.")
+        ok, message = self.bluetooth.disconnect(clean)
+        if not ok and message:
+            self.toast(message, "warn")
+        self.publish_state()
+        return ok, message
+
+    def refresh_devices(self) -> None:
+        if not self.sim:
+            self._devices = list_playback_devices()
+            refresh = getattr(self.bluetooth, "refresh", None)
+            if callable(refresh):
+                refresh()
+        self.refresh_muse_status()
+        self.publish_state()
+        self.toast("Speaker list refreshed.")
+
+    def _set_speaker_test(
+        self,
+        *,
+        active: bool,
+        status: str,
+        message: str,
+        route: str | None = None,
+        volume: int | None = None,
+    ) -> None:
+        self._speaker_test = {
+            "active": bool(active),
+            "status": status,
+            "message": message,
+            "route": route,
+            "volume": volume,
+            "at": time.time(),
+        }
+
+    def _reset_speaker_test(self) -> None:
+        if self._speaker_test_task is not None and not self._speaker_test_task.done():
+            return
+        self._speaker_test = {
+            "active": False,
+            "status": "idle",
+            "message": "",
+            "route": None,
+            "volume": None,
+            "at": time.time(),
+        }
+
+    def _cancel_speaker_test(self, message: str = "Speaker test stopped.") -> None:
+        task = self._speaker_test_task
+        if task is None or task.done():
+            self._speaker_test_task = None
+            self._reset_speaker_test()
+            return
+        self._speaker_test_gen += 1
+        task.cancel()
+        self._speaker_test_task = None
+        self._set_speaker_test(
+            active=False,
+            status="stopped",
+            message=message,
+            route=self._speaker_test.get("route"),
+            volume=self._speaker_test.get("volume"),
+        )
+
+    async def _stop_speaker_test(self, message: str = "Speaker test stopped.") -> None:
+        task = self._speaker_test_task
+        if task is None or task.done():
+            self._speaker_test_task = None
+            self._reset_speaker_test()
+            return
+        self._speaker_test_gen += 1
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+        self._speaker_test_task = None
+        self._set_speaker_test(
+            active=False,
+            status="stopped",
+            message=message,
+            route=self._speaker_test.get("route"),
+            volume=self._speaker_test.get("volume"),
+        )
+
+    @staticmethod
+    def _speaker_output_failure(output) -> str | None:
+        if getattr(output, "failed", False):
+            return str(getattr(output, "error", None) or "Audio output failed.")
+        return None
+
+    async def test_speaker(self) -> tuple[bool, str | None]:
+        if self._active:
+            message = "End the conversation before testing the speaker."
+            self.toast(message, "warn")
+            return False, message
+        if self._speaker_test_task is not None and not self._speaker_test_task.done():
+            return False, "Speaker test is already playing."
+        if self.sim:
+            choice = {"kind": "sim"}
+        else:
+            choice = resolve_output(self.settings.output_device, self._output_devices())
+        _setting_key, volume_class, volume = self._volume_setting_for(choice)
+        if volume_class is None:
+            message = "Captions only — connect a speaker."
+            self._set_speaker_test(
+                active=False,
+                status="captions",
+                message=message,
+                route=None,
+                volume=None,
+            )
+            self.publish_state()
+            self.toast(message, "info")
+            return False, message
+        label = choice.get("label") or choice.get("id") or "Speaker"
+        self._speaker_test_gen += 1
+        gen = self._speaker_test_gen
+        self._set_speaker_test(
+            active=True,
+            status="playing",
+            message=f"Playing test chime on {label} at {volume}%.",
+            route=label,
+            volume=int(volume),
+        )
+        self._speaker_test_task = self._spawn(
+            self._run_speaker_test(gen, choice, label, int(volume))
+        )
+        self.publish_state()
+        return True, None
+
+    async def _run_speaker_test(self, gen: int, choice: dict, label: str, volume: int) -> None:
+        output = None
+        status = "ok"
+        message = f"Speaker ready on {label} at {volume}%."
+        try:
+            output = self._output_factory(choice)
+            await asyncio.to_thread(output.start)
+            failure = self._speaker_output_failure(output)
+            if failure:
+                raise RuntimeError(failure)
+            pcm = generate_test_tone(self.speaker_test_seconds, volume)
+            for offset in range(0, len(pcm), FRAME_BYTES):
+                chunk = pcm[offset:offset + FRAME_BYTES]
+                await asyncio.to_thread(output.write, chunk)
+                failure = self._speaker_output_failure(output)
+                if failure:
+                    raise RuntimeError(failure)
+                await asyncio.sleep(FRAME_SECONDS)
+            await asyncio.sleep(getattr(output, "output_latency", 0.0))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            detail = (str(exc).strip() or type(exc).__name__).rstrip(".")
+            status = "error"
+            message = f"Speaker test failed: {detail[:140]}. Captions stay on."
+        finally:
+            if output is not None:
+                try:
+                    await asyncio.to_thread(output.close)
+                except Exception:
+                    log.warning("could not close speaker test output", exc_info=True)
+        if gen != self._speaker_test_gen:
+            return
+        if status == "ok":
+            self._set_speaker_test(
+                active=False, status="ok", message=message, route=label, volume=volume
+            )
+            self.publish_state()
+            self.toast(message, "info")
+            log.info("speaker test ok on %s at %s%%", label, volume)
+        else:
+            self._set_speaker_test(
+                active=False, status="error", message=message, route=label, volume=volume
+            )
+            self.publish_state()
+            self.toast(message, "warn")
+            log.warning("speaker test failed on %s: %s", label, message)
 
     def refresh_muse_status(self) -> bool:
         new = read_muse_status(self.sim)
@@ -751,6 +1175,140 @@ class MuseThingDaemon:
         self.refresh_muse_status()
         self.publish_state()
 
+    def _record_gesture(self, name: str, value: int | None, gesture: str, hold_ms: int) -> None:
+        entry: dict = {
+            "key": name,
+            "gesture": gesture,
+            "hold_ms": max(0, int(hold_ms)),
+            "at": round(time.time(), 3),
+        }
+        if value is not None:
+            entry["value"] = value
+        self._last_gesture = entry
+
+    @staticmethod
+    def _key_id(name: str, value: int | None) -> str:
+        return f"{name}:{value}" if name == "preset" else name
+
+    async def _long_timer(self, key_id: str) -> None:
+        try:
+            await asyncio.sleep(self.long_press_s)
+        except asyncio.CancelledError:
+            return
+        info = self._keys_down.get(key_id)
+        if info is None or info["fired"]:
+            return
+        info["fired"] = True
+        try:
+            await self._long_action(info["name"], info["value"], info)
+        except Exception:
+            log.exception("long-press action failed for %s", key_id)
+
+    async def _key_down(self, key_id: str, name: str, value: int | None) -> None:
+        if key_id in self._keys_down:
+            return
+        info = {
+            "name": name,
+            "value": value,
+            "started": time.monotonic(),
+            "fired": False,
+            "mute_prev": None,
+            "mute_transient": False,
+        }
+        if name == "mute" and self._active:
+            prev = bool(self.settings.mic_muted)
+            info["mute_prev"] = prev
+            info["mute_transient"] = True
+            self._apply_transient_mute(not prev)
+        self._keys_down[key_id] = info
+        self._key_timers[key_id] = asyncio.create_task(
+            self._long_timer(key_id), name=f"musething-key-{key_id}"
+        )
+
+    async def _key_up(self, key_id: str) -> None:
+        info = self._keys_down.pop(key_id, None)
+        if info is None:
+            return
+        timer = self._key_timers.pop(key_id, None)
+        if timer is not None:
+            timer.cancel()
+        hold_ms = int(round((time.monotonic() - info["started"]) * 1000))
+        name = info["name"]
+        value = info["value"]
+        fired = bool(info["fired"])
+        if info["mute_transient"]:
+            prev = bool(info["mute_prev"])
+            if fired:
+                self._record_gesture(name, value, "long", hold_ms)
+                self._apply_transient_mute(prev)
+            else:
+                self._record_gesture(name, value, "short", hold_ms)
+                self.set_mute(not prev)
+            return
+        if fired:
+            self._record_gesture(name, value, "long", hold_ms)
+            self.publish_state()
+            return
+        self._record_gesture(name, value, "short", hold_ms)
+        await self._short_action(name, value)
+
+    async def _select(self, *, short: bool) -> None:
+        if self.overlay == "ambient":
+            self.close_overlay()
+            return
+        if self.overlay is not None:
+            self.hub.publish({"type": "input", "action": "activate", "id": self.focus})
+            return
+        if short and self.tab == "settings":
+            if self._active and self.focus not in CALL_FOCUS_IDS:
+                await self.end_call("user")
+                return
+            self.hub.publish({"type": "input", "action": "activate", "id": self.focus})
+            return
+        await self.toggle_call()
+
+    async def _short_action(self, name: str, value: int | None) -> None:
+        if name == "select":
+            await self._select(short=True)
+        elif name == "back":
+            if self.overlay is not None:
+                self.close_overlay()
+            elif self._active:
+                await self.end_call("user")
+            elif self.tab != "home":
+                self.set_tab("home")
+        elif name == "mute":
+            self.toggle_mute()
+        elif name == "preset" and value is not None:
+            self.set_tab(TABS[value - 1])
+
+    async def _long_action(self, name: str, value: int | None, info: dict) -> None:
+        if name == "preset":
+            if value == 1:
+                self.open_overlay("quick-actions")
+            elif value == 2:
+                self.set_tab("chat")
+                self.hub.publish({"type": "input", "action": "jump-latest"})
+            elif value == 3:
+                if self.overlay == "ambient":
+                    self.close_overlay()
+                else:
+                    self.open_overlay("ambient")
+            elif value == 4:
+                self.open_overlay("quick-settings")
+        elif name == "select":
+            await self._select(short=False)
+        elif name == "back":
+            changed = self.overlay is not None or self.tab != "home"
+            self.overlay = None
+            self.focus = None
+            self.tab = "home"
+            if changed:
+                self.publish_state()
+        elif name == "mute":
+            if not info.get("mute_transient"):
+                self.open_overlay("quick-settings")
+
     async def handle_input(self, event: dict) -> None:
         if not isinstance(event, dict):
             return
@@ -760,25 +1318,36 @@ class MuseThingDaemon:
             if isinstance(delta, bool) or not isinstance(delta, int):
                 return
             delta = max(-4, min(4, delta))
+            if self.overlay == "ambient":
+                self.close_overlay()
+                return
             if delta:
                 self.hub.publish({"type": "input", "action": "wheel", "delta": delta})
         elif etype == "key":
             name = event.get("name")
-            if name == "select":
-                await self.toggle_call()
-            elif name == "back":
-                if self._active:
-                    await self.end_call("user")
-                elif self.tab != "home":
-                    self.set_tab("home")
-            elif name == "mute":
-                self.toggle_mute()
-            elif name == "preset":
-                value = event.get("value")
-                if isinstance(value, bool) or not isinstance(value, int):
+            value = event.get("value")
+            if name not in ("select", "back", "mute", "preset"):
+                return
+            if name == "preset":
+                if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 4:
                     return
-                if 1 <= value <= 4:
-                    self.set_tab(TABS[value - 1])
+            else:
+                value = None
+            phase = event.get("phase")
+            key_id = self._key_id(name, value)
+            if phase == "down":
+                # Any key wakes Ambient mode. Swallow that first press.
+                if self.overlay == "ambient":
+                    self.close_overlay()
+                    return
+                await self._key_down(key_id, name, value)
+            elif phase == "up":
+                await self._key_up(key_id)
+            elif phase is None:
+                # Backward-compatible tap for older callers and tests.
+                self._record_gesture(name, value, "short", 0)
+                await self._short_action(name, value)
+            # Repeated key-down events are intentionally ignored until release.
 
     # ------------------------------------------------------------------
     # Telemetry loop and snapshot
@@ -822,6 +1391,11 @@ class MuseThingDaemon:
         now_mono = time.monotonic()
         phase = self._phase()
         mic_meter = self.mic.meter()
+        volumes = {
+            "bluetooth": int(self.settings.volume_bluetooth),
+            "device": int(self.settings.volume_device),
+        }
+        test_snapshot = dict(self._speaker_test)
         if self.sim:
             mic_info = {
                 "kind": self.mic.kind,
@@ -838,6 +1412,13 @@ class MuseThingDaemon:
                 "label": "Simulator (no speaker)",
                 "error": self._output_error,
                 "text_only": True,
+                "connected": None,
+                "offline": False,
+                "offline_kind": None,
+                "volume_class": None,
+                "volume": None,
+                "volumes": dict(volumes),
+                "test": test_snapshot,
                 "devices": [],
             }
         else:
@@ -851,26 +1432,38 @@ class MuseThingDaemon:
             }
             devices = self._output_devices()
             choice = resolve_output(self.settings.output_device, devices)
-            disconnected_bt = (
-                choice.get("kind") == "bluetooth" and not choice.get("connected")
+            kind = choice.get("kind")
+            disconnected_bt = kind == "bluetooth" and not choice.get("connected")
+            disconnected_device = (
+                kind == "device" and choice.get("connected") is False
             )
+            offline = disconnected_bt or disconnected_device
+            _setting_key, volume_class, volume = self._volume_setting_for(choice)
             output = {
                 "selected": self.settings.output_device,
                 "resolved": choice.get("id"),
-                "kind": choice.get("kind"),
+                "kind": kind,
                 "label": (
-                    "Text only" if disconnected_bt else choice.get("label")
+                    "Text only" if offline else choice.get("label")
                 ),
                 "error": self._output_error,
                 "text_only": (
-                    choice.get("kind") == "none"
-                    or disconnected_bt
+                    kind == "none"
+                    or offline
                     or bool(self._output_error)
                 ),
                 "connected": (
                     bool(choice.get("connected"))
-                    if choice.get("kind") == "bluetooth" else None
+                    if kind in ("bluetooth", "device") else None
                 ),
+                "offline": offline,
+                "offline_kind": (
+                    "bluetooth" if disconnected_bt else ("usb" if disconnected_device else None)
+                ),
+                "volume_class": volume_class,
+                "volume": volume,
+                "volumes": dict(volumes),
+                "test": test_snapshot,
                 "devices": [
                     {
                         key: device[key]
@@ -884,6 +1477,8 @@ class MuseThingDaemon:
         input_info = {
             "mode": "sim" if self.sim else "evdev",
             "devices": self._input.snapshot() if self._input is not None else [],
+            "held": sorted(self._keys_down.keys()),
+            "last_gesture": dict(self._last_gesture) if self._last_gesture is not None else None,
         }
         system = dict(self._system)
         if self.sim:
@@ -915,6 +1510,12 @@ class MuseThingDaemon:
             "now": now_epoch,
             "uptime_s": round(now_mono - self.started_mono, 1),
             "tab": self.tab,
+            "ui": {
+                "overlay": self.overlay,
+                "focus": self.focus,
+                "stack": [self.overlay] if self.overlay is not None else [],
+            },
+            "onboarding": self._onboarding_snapshot(),
             "call": call,
             "muse": dict(self._muse),
             "pairing": {**self.pairing.snapshot(), "simulated": self.sim},
@@ -933,6 +1534,8 @@ class MuseThingDaemon:
                 "idle_timeout_s": self.settings.idle_timeout_s,
                 "overall_timeout_s": self.settings.overall_timeout_s,
                 "output_device": self.settings.output_device,
+                "volume_bluetooth": self.settings.volume_bluetooth,
+                "volume_device": self.settings.volume_device,
             },
             "choices": CHOICES,
             "transcript": [dict(entry) for entry in self.transcript],

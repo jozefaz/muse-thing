@@ -255,6 +255,16 @@ class BlueZBackend:
             return BluetoothAudioError(
                 "Could not connect to the speaker. Make sure it is on and nearby."
             )
+        if action == "disconnect":
+            if name == "org.bluez.Error.NotReady":
+                return BluetoothAudioError("Bluetooth is not ready yet. Try again in a moment.")
+            if name == "org.bluez.Error.Failed":
+                return BluetoothAudioError(
+                    "Could not disconnect from the speaker. Make sure it is not in use and try again."
+                )
+            return BluetoothAudioError(
+                "Could not disconnect from the speaker. Try again in a moment."
+            )
         if action == "discover":
             if name == "org.bluez.Error.NotReady":
                 return BluetoothAudioError("Bluetooth is not ready yet. Try again in a moment.")
@@ -524,6 +534,34 @@ class BlueZBackend:
                 ) from exc
             raise self._wrap("connect", exc) from exc
 
+    def disconnect(self, mac: object) -> None:
+        clean = normalize_mac(mac)
+        if clean is None:
+            raise BluetoothAudioError("That is not a valid Bluetooth address.")
+        objects = self._managed_objects()
+        found = self._find_device(objects, clean)
+        if found is None:
+            raise BluetoothAudioError(
+                "The speaker is not in the Bluetooth list. Scan again."
+            )
+        device_path, props = found
+        if not bool(props.get("Connected", False)):
+            return
+        try:
+            self._device_interface(device_path).Disconnect(timeout=10)
+        except Exception as exc:
+            name = self._error_name(exc)
+            if name in (
+                "org.bluez.Error.NotConnected",
+                "org.bluez.Error.AlreadyDisconnected",
+            ):
+                return
+            if name in _SERVICE_ERRORS:
+                raise BluetoothUnavailable(
+                    "Bluetooth service is not running. Try again after Bluetooth starts."
+                ) from exc
+            raise self._wrap("disconnect", exc) from exc
+
 
 # ---------------------------------------------------------------------------
 # Background controller and UI snapshot
@@ -541,6 +579,7 @@ class BluetoothAudioController:
         sim: bool = False,
         backend=None,
         on_connected=None,
+        on_disconnected=None,
         scan_seconds: float = 8.0,
         connect_timeout_s: float = 4.0,
         connect_poll_s: float = 0.3,
@@ -548,6 +587,7 @@ class BluetoothAudioController:
         self.loop = loop
         self.on_change = on_change
         self.on_connected = on_connected
+        self.on_disconnected = on_disconnected
         self.sim = bool(sim)
         self.scan_seconds = float(scan_seconds)
         self.connect_timeout_s = float(connect_timeout_s)
@@ -602,7 +642,7 @@ class BluetoothAudioController:
         return self._busy or self._scanning
 
     def is_connecting(self) -> bool:
-        return self._busy and self._action == "connect"
+        return self._busy and self._action in ("connect", "disconnect")
 
     # -- passive refresh -----------------------------------------------------
     def refresh(self) -> bool:
@@ -843,5 +883,109 @@ class BluetoothAudioController:
                 self._available = False
                 self._problem = result.get("error")
             self._error = result.get("error") or "Bluetooth connection failed."
+            self._last_message = None
+        self._changed()
+
+    # -- disconnect ----------------------------------------------------------
+    def disconnect(self, mac: object) -> tuple[bool, str | None]:
+        clean = normalize_mac(mac)
+        if clean is None:
+            return False, "That is not a valid Bluetooth address."
+        if self.sim or self.backend is None:
+            return False, "Bluetooth audio is simulated in demo mode."
+        if self._busy or self._scanning:
+            return False, "Bluetooth is busy. Wait for the current action to finish."
+        self._busy = True
+        self._action = "disconnect"
+        self._pending_mac = clean
+        self._error = None
+        known = next((d for d in self._devices if d["mac"] == clean), None)
+        label = known["name"] if known else clean
+        self._last_message = f"Disconnecting from {label}…"
+        threading.Thread(
+            target=self._disconnect_worker,
+            args=(clean,),
+            name="musething-bt-disconnect",
+            daemon=True,
+        ).start()
+        return True, None
+
+    def _disconnect_worker(self, mac: str) -> None:
+        error: str | None = None
+        unavailable = False
+        result: dict | None = None
+        try:
+            devices = self.backend.list_devices()
+            info = next((d for d in devices if d["mac"] == mac), None)
+            if info is None:
+                raise BluetoothAudioError(
+                    "That speaker is no longer in the Bluetooth list. Scan again."
+                )
+            name = info["name"]
+            if info["connected"]:
+                self.backend.disconnect(mac)
+                deadline = time.monotonic() + self.connect_timeout_s
+                while True:
+                    devices = self.backend.list_devices()
+                    updated = next((d for d in devices if d["mac"] == mac), None)
+                    if updated is None or not updated["connected"]:
+                        if updated is not None:
+                            name = updated["name"]
+                        break
+                    if time.monotonic() >= deadline:
+                        raise BluetoothAudioError(
+                            "The speaker did not disconnect. Try again in a moment."
+                        )
+                    time.sleep(self.connect_poll_s)
+            fresh = self.backend.list_devices()
+            fresh_info = next((d for d in fresh if d["mac"] == mac), None) or info
+            name = fresh_info["name"]
+            result = {
+                "ok": True,
+                "mac": mac,
+                "name": name,
+                "devices": audio_output_devices(fresh),
+                "message": f"Disconnected from {name}. Captions stay on.",
+            }
+        except BluetoothUnavailable as exc:
+            error = str(exc)
+            unavailable = True
+        except BluetoothAudioError as exc:
+            error = str(exc)
+        except Exception as exc:
+            log.exception("Bluetooth disconnect failed")
+            error = f"Bluetooth disconnect failed ({type(exc).__name__})."
+        if result is None:
+            result = {
+                "ok": False,
+                "mac": mac,
+                "error": error or "Bluetooth disconnect failed.",
+                "unavailable": unavailable,
+                "devices": self._list_outputs_safe(),
+            }
+        self._schedule(self._disconnect_done, result)
+
+    def _disconnect_done(self, result: dict) -> None:
+        self._busy = False
+        self._action = None
+        self._pending_mac = None
+        devices = result.get("devices")
+        if devices is not None:
+            self._devices = list(devices)
+        if result.get("ok"):
+            self._available = True
+            self._problem = None
+            self._error = None
+            self._last_message = result.get("message")
+            if self.on_disconnected is not None:
+                try:
+                    self.on_disconnected(result["mac"], result.get("name") or result["mac"])
+                except Exception:
+                    log.exception("Bluetooth disconnected callback raised")
+        else:
+            if result.get("unavailable"):
+                self._available = False
+                self._problem = result.get("error")
+            self._error = result.get("error") or "Bluetooth disconnect failed."
             self._last_message = None
         self._changed()

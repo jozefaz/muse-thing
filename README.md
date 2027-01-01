@@ -41,15 +41,29 @@ resolution.*
   using `aplay`. Captions always stream on the Avatar. If no speaker is
   selected, Bluetooth is unavailable or disconnected, or playback fails, the
   call continues with captions only.
+- **Output picker, volume, and speaker test.** Pick Auto, Captions only, USB/ALSA
+  devices with full names and `plughw` ids, or Bluetooth speakers with state and
+  MAC tail. Volume is saved per output type (Bluetooth vs USB) in 10% steps in
+  Settings and Quick Settings. “Test these speakers” plays a generated 1-second
+  chime at the saved volume, or reports “Captions only — connect a speaker.”
+  A selected Bluetooth speaker that disconnects shows offline with captions
+  fallback; Auto skips it. Scan and Refresh devices sit in the picker.
 - **Bluetooth speaker setup.** Settings → Bluetooth speaker scans, pairs, trusts,
-  and connects A2DP speakers over BlueZ/D-Bus. The speaker choice is saved as
-  `bt:AA:BB:CC:DD:EE:FF`; auto prefers a connected Bluetooth speaker, then a USB
-  DAC, then card 0.
+  connects, and disconnects A2DP speakers over BlueZ/D-Bus. The speaker choice
+  is saved as `bt:AA:BB:CC:DD:EE:FF`; auto prefers a connected Bluetooth speaker,
+  then a USB DAC, then card 0. Connected rows offer Disconnect, and the selected
+  row offers Test.
 - **Hardware controls.** Grabs the `gpio-keys` and `rotary` evdev devices, so
   buttons and wheel work even while Chromium owns the touchscreen. Touch goes to
   Chromium as usual.
 - **Mute.** The mute key (or the UI) zeros the microphone stream immediately and
   shows a muted orb and notice.
+- **Setup wizard and Control Legend.** First boot auto-opens a 6-step setup
+  guide (welcome, network, SDK token, Muse pairing, speaker, control tour).
+  Close it and it resumes at the same step next boot; use “I’ll explore first”
+  or Settings → Setup & help to run or replay it. The tabbed Control Legend
+  lists Buttons, Wheel & touch, and Status & icons, and opens from the rail
+  footer, Face hints, Controls card, Preset 2 long press, and Help card.
 - **Pairing in Settings.** Opens the SDK's BLE pairing window and reports its
   state in the UI. The SDK token is stored separately with a small setup helper.
 - **Simulator.** `--sim` runs the whole stack on a laptop with a fake Muse
@@ -77,6 +91,19 @@ resolution.*
   the same time. In host role a USB DAC (and a USB Ethernet adapter) can work,
   but the gadget network and USB SSH go away. Host mode needs a **powered OTG
   hub** because the port is also the power input.
+- **Setup wizard hardware steps are not verified.** The Control Legend and setup
+  wizard are host-tested and simulator-checked. The wizard shows live network,
+  token, pairing, and speaker state, with simulator copy where no hardware
+  exists. Real Bluetooth pairing, BLE naming, and speaker selection from inside
+  the wizard still need hardware validation.
+- **Volume, speaker test, and disconnect are host-tested.** Volume memory,
+  generated chime audio, offline fallback, and disconnect use fake backends and
+  simulator copy. The test chime through `aplay`, real output volume, and BlueZ
+  `Disconnect` behavior still need hardware validation.
+- **Key timing is not hardware-verified.** Key down/up, hold tracking, overlays,
+  and wheel/Dial focus are tested on the host and in the simulator. Real evdev
+  repeat behavior, long-press comfort, and wheel detent feel are unverified on
+  Car Thing hardware.
 - **No wake word yet.** Start and end calls with the dial, Back, or the UI.
 - **No on-screen keyboard.** The faceplate has no text inputs, so the SDK token
   is written from a shell with `musething-setup`.
@@ -112,6 +139,8 @@ scripts/sdk-check.sh       Builds the pinned SDK in a venv; runs contract tests
 Justfile                   sim, test, sdk-check, check, build, shell, flash helpers
 docs/screenshots/          Simulator screenshots at 800×480
 docs/carthing-ecosystem.md Existing Car Thing code, hardware fit, SDK build chain
+docs/muse-thing-experience-spec.md   Complete end-to-end experience spec (Round 1, target)
+docs/muse-thing-charm-brainstorm.md  Round 2 Muse charm and gadget opportunity brainstorm
 ```
 
 ## Try it on a computer (simulator)
@@ -129,11 +158,16 @@ Simulator keyboard controls (mouse/touch work too):
 
 | Key | Action |
 | --- | --- |
-| `1` `2` `3` `4` | Preset buttons: Home, Chat, Face, Settings |
-| Arrow keys | Scroll the active screen (acts as the wheel) |
-| Space or Enter | Start or end a conversation (dial click) |
-| `M` | Mute or unmute the microphone |
-| Backspace or Esc | End a call, or return to Home |
+| `1` `2` `3` `4` | Presets: Home, Chat, Face, Settings. Hold for Quick Actions, latest reply, Ambient, Quick Settings |
+| Arrow keys | Scroll, or move the focus ring in Settings and dialogs |
+| Space or Enter | Select the focused control; otherwise start or end a conversation. Hold for global talk/end |
+| `M` | Mute or unmute. Hold during a call for temporary mute; hold outside a call for Quick Settings |
+| Backspace or Esc | Close a dialog, end a call, or go Home. Hold to go Home and keep a call active |
+
+Key down and key up are sent to the daemon, so hold and long-press actions
+match the physical controls. Press and release quickly for a short press. On a
+fresh state directory the setup wizard opens on boot; close it or choose “I’ll
+explore first”, then find it again in Settings → Setup & help.
 
 The fake backend cycles through demo answers: it listens for about 1.5 s, thinks
 for 0.8 s, streams the reply as text, and then waits for the next turn.
@@ -142,16 +176,31 @@ for 0.8 s, streams the reply as text, and then waits for the next turn.
 
 | Car Thing control | Linux input | muse-thing behavior |
 | --- | --- | --- |
-| Preset 1–4 | `KEY_1`–`KEY_4` | Open Home, Chat, Face, Settings |
-| Scroll wheel | `REL_HWHEEL` | Scroll the active screen |
-| Dial click | `KEY_ENTER` | Start or end a conversation |
-| Back | `KEY_ESC` | End an active call; otherwise return Home |
-| Mute | `KEY_M` | Mute/unmute microphones; muted frames are zeroed |
-| Touch | Chromium | Tap buttons and scroll lists |
+| Preset 1–4 short | `KEY_1`–`KEY_4` down + up | Open Home, Chat, Face, Settings (closes any open dialog) |
+| Preset 1–4 hold | `KEY_1`–`KEY_4` (750 ms) | 1 Quick Actions · 2 Jump to latest reply · 3 Ambient · 4 Quick Settings |
+| Scroll wheel | `REL_HWHEEL` | Scroll, or move focus in Settings and dialogs |
+| Dial short | `KEY_ENTER` down + up | Select the focused Settings or dialog control; otherwise start or end a conversation |
+| Dial hold | `KEY_ENTER` (750 ms) | Talk or end from any screen when no dialog is open; in a dialog, select the focused control |
+| Back short | `KEY_ESC` down + up | Close a dialog, end an active call, or go Home |
+| Back hold | `KEY_ESC` (750 ms) | Close any dialog and go Home; an active call stays active |
+| Mute short | `KEY_M` down + up | Toggle microphone mute; muted frames are zeroed |
+| Mute hold | `KEY_M` (750 ms) | In a call, temporary mute while held; outside a call, open Quick Settings |
+| Touch | Chromium | Tap controls; tapping a Settings or dialog control also moves the focus ring |
+
+Tap the rail footer hint, the Face hints, or the Controls card to open the
+Control Legend. It has three tabs: Buttons, Wheel & touch, and Status & icons.
+The setup wizard auto-opens on first boot when onboarding is incomplete, resumes
+at the saved step after a restart, and finishes from the Control tour. In a
+dialog, the wheel moves focus and Dial selects; setup steps show live daemon
+state and simulator copy where the simulator has no hardware.
 
 The daemon opens the evdev devices named `gpio-keys` (or compatible) and
 `rotary`, and grabs them exclusively (`EVIOCGRAB`). If a device is missing, the
 daemon keeps running and reports what it found in Settings → Hardware & system.
+The input reader sends key down and key up events; repeated key-down events are
+ignored so one physical press is one gesture. Key timing and hold behavior are
+host-tested and simulator-checked; real Car Thing key repeat and comfort of the
+750 ms threshold still need hardware validation.
 
 The panel is a 480×800 portrait display rotated to 800×480 by Weston. The UI
 canvas is fixed at 800×480 and scaled to fill the viewport.
@@ -377,19 +426,30 @@ host, tunnel port 8787 over SSH.
 | `GET /api/health` | `{ok, service, version, mode, active}` |
 | `GET /api/state` | Full snapshot: Muse, pairing, Bluetooth, audio, network, system, settings, transcript |
 | `GET /api/events` | SSE stream: initial `state`, then `state`, `meter`, `toast`, `input` events |
-| `POST /api/action` | `toggle_call`, `start_call`, `end_call`, `toggle_mute`, `set_mute`, `set_tab`, `set_setting`, `start_pairing`, `scan_bluetooth`, `connect_bluetooth` (`mac`), `refresh` |
+| `POST /api/action` | `toggle_call`, `start_call`, `end_call`, `toggle_mute`, `set_mute`, `set_tab`, `set_setting`, `start_pairing`, `scan_bluetooth`, `connect_bluetooth` (`mac`), `refresh`, `open_overlay` (`overlay`), `close_overlay`, `set_focus` (`id`), `setup_start` (optional `step`), `setup_next`, `setup_prev`, `setup_skip`, `setup_finish`, `disconnect_bluetooth` (`mac`), `test_speaker`, `refresh_devices` |
 | `POST /api/input` | Simulator only (403 in device mode): `key` (preset/select/back/mute) or `wheel` |
 
 Settings keys and choices: `mic_gain_db` (0, 6, 12, 18), `mic_threshold`
 (0, 300, 800), `idle_timeout_s` (30, 60, 90, 180, 300), `output_device`
-(`auto`, `none`, a detected `plughw:CARD,DEV`, or `bt:AA:BB:CC:DD:EE:FF`).
-Bluetooth ids are normalized to uppercase. Unknown keys and malformed values
-are rejected. Useful state fields: `bluetooth` (`available`, `problem`,
+(`auto`, `none`, a detected `plughw:CARD,DEV`, or `bt:AA:BB:CC:DD:EE:FF`),
+`volume_bluetooth` and `volume_device` (0–100 in steps of 10, default 70), and
+`output_volume` (sets the active route's saved volume; rejected when captions
+only or offline). Onboarding state is persisted as `onboarding_complete`,
+`onboarding_step`, and `onboarding_skipped`; these are managed by wizard
+actions and rejected by `set_setting`. Bluetooth ids are normalized to
+uppercase. Unknown keys and malformed values are rejected. State includes
+`onboarding` (`complete`,
+`step`, `step_index`, `steps`, `total_steps`, `skipped_steps`, `active`) and
+`ui` (`overlay`, `focus`, `stack`). Useful state fields: `bluetooth` (`available`, `problem`,
 `scanning`, `busy`, `action`, `pending_mac`, `devices`, `error`,
 `last_message`), and `audio.output` (`selected`, `resolved`, `kind`, `label`,
-`error`, `text_only`, `connected`, `devices`). A Bluetooth output that is
-selected but disconnected reports `kind: "bluetooth"`, `connected: false`, and
-`text_only: true`.
+`error`, `text_only`, `connected`, `devices`, `offline`, `offline_kind`,
+`volume_class`, `volume`, `volumes`, `test`). A Bluetooth output that is
+selected but disconnected reports `kind: "bluetooth"`, `connected: false`,
+`offline: true`, `offline_kind: "bluetooth"`, and `text_only: true`; an
+unplugged USB device reports `offline_kind: "usb"`. `audio.output.test` holds
+`active`, `status` (`idle`, `playing`, `ok`, `error`, `captions`, `stopped`),
+`message`, `route`, `volume`, and `at`.
 
 Call states: `idle` → `starting` → `listening` ↔ `thinking` ↔ `speaking`.
 End reasons appear in Chat (`user`, `idle_timeout`, `overall_timeout`,
@@ -422,11 +482,19 @@ The default host suite uses only the Python standard library. It covers:
   end, mute persistence, settings updates, presets/back/wheel, output failure
   warnings, backend errors, unpaired preflight, Bluetooth routing/fallback,
   connect-save callback, and call/pairing guards on Bluetooth setup;
+- setup wizard auto-open, step next/prev, skip, close/resume across restart,
+  finish toast, replay, onboarding settings persistence/validation, and
+  Control Legend default focus;
+- output volume validation and per-route memory, generated test tone length and
+  volume scaling, Bluetooth disconnect state/errors/busy guards, offline
+  Bluetooth and unplugged USB states, speaker test success/failure/captions/call
+  guards, and chime stop before a call starts;
 - avatar caption state: state prompts, mute notice, live streaming, interrupted
   reply, error caption, persistence after a call, and reset for a new call;
-- HTTP static serving, actions and validation (including Bluetooth scan/connect
-  and `bt:MAC` settings), simulator input, SSE state/meter/wheel events, and
-  device-mode rejection of input injection;
+- HTTP static serving, actions and validation (including Bluetooth scan/connect/
+  disconnect, `bt:MAC` settings, setup wizard actions/step validation, output
+  volume, speaker test, and Refresh devices), simulator input,
+  SSE state/meter/wheel events, and device-mode rejection of input injection;
 - SDK token validation/storage helper, SDK event normalization, hooks, sim
   status, and pairing controller.
 

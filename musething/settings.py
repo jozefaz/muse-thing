@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .bluetooth_audio import bluetooth_output_id, is_bluetooth_output, mac_from_output_id
@@ -15,15 +15,18 @@ from .bluetooth_audio import bluetooth_output_id, is_bluetooth_output, mac_from_
 log = logging.getLogger("musething.settings")
 
 TABS = ("home", "chat", "face", "settings")
+ONBOARDING_STEPS = ("welcome", "network", "token", "pairing", "speaker", "tour")
 
 MIC_GAIN_CHOICES = (0.0, 6.0, 12.0, 18.0)
 MIC_THRESHOLD_CHOICES = (0, 300, 800)
 IDLE_TIMEOUT_CHOICES = (30, 60, 90, 180, 300)
+VOLUME_CHOICES = tuple(range(0, 101, 10))
 
 CHOICES = {
     "mic_gain_db": list(MIC_GAIN_CHOICES),
     "mic_threshold": list(MIC_THRESHOLD_CHOICES),
     "idle_timeout_s": list(IDLE_TIMEOUT_CHOICES),
+    "output_volume": list(VOLUME_CHOICES),
 }
 
 _OUTPUT_RE = re.compile(r"^plughw:\d+,\d+$")
@@ -43,7 +46,12 @@ class Settings:
     idle_timeout_s: int = 90
     overall_timeout_s: int = 3600
     output_device: str = "auto"  # "auto", "none", "plughw:CARD,DEV", or "bt:MAC"
+    volume_bluetooth: int = 70  # 0-100 in steps of 10, saved for Bluetooth speakers
+    volume_device: int = 70  # 0-100 in steps of 10, saved for USB/ALSA devices
     mic_muted: bool = False
+    onboarding_complete: bool = False
+    onboarding_step: str = "welcome"
+    onboarding_skipped: list[str] = field(default_factory=list)
 
     def apply_dict(self, data: object) -> None:
         """Load known values from saved JSON, keeping defaults for the rest."""
@@ -53,11 +61,21 @@ class Settings:
             if key not in self.__dataclass_fields__:
                 continue
             try:
-                if key == "output_device" or key in CHOICES:
+                if key == "output_device" or key in CHOICES or key in ("volume_bluetooth", "volume_device"):
                     value = validate_setting(key, value)
-                elif key == "mic_muted":
+                elif key in ("mic_muted", "onboarding_complete"):
                     if not isinstance(value, bool):
-                        raise SettingsError("mic_muted must be true or false")
+                        raise SettingsError(f"{key} must be true or false")
+                elif key == "onboarding_step":
+                    if value not in ONBOARDING_STEPS:
+                        raise SettingsError("onboarding_step is not a known step")
+                elif key == "onboarding_skipped":
+                    if not isinstance(value, list) or any(
+                        not isinstance(item, str) or item not in ONBOARDING_STEPS or item == "welcome"
+                        for item in value
+                    ):
+                        raise SettingsError("onboarding_skipped is not a valid step list")
+                    value = list(dict.fromkeys(value))
                 elif key in ("mic_channels", "mic_rate", "overall_timeout_s"):
                     if isinstance(value, bool) or not isinstance(value, int):
                         raise SettingsError(f"{key} must be an integer")
@@ -108,6 +126,12 @@ def validate_setting(key: str, value: object) -> object:
         raise SettingsError(
             "output_device must be auto, none, plughw:CARD,DEV, or bt:ADDRESS"
         )
+    if key in ("output_volume", "volume_bluetooth", "volume_device"):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SettingsError(f"{key} must be an integer from 0 to 100 in steps of 10")
+        if value not in VOLUME_CHOICES:
+            raise SettingsError(f"{key} must be 0 to 100 in steps of 10")
+        return value
     raise SettingsError(f"setting {key!r} cannot be changed")
 
 

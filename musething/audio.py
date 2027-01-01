@@ -579,6 +579,45 @@ FRAME_SECONDS = FRAME_SAMPLES / VOICE_RATE
 # ---------------------------------------------------------------------------
 
 
+def generate_test_tone(seconds: float = 1.0, volume: int = 70) -> bytes:
+    """Return a pleasant 24 kHz mono PCM16 chime scaled to ``volume`` percent."""
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        seconds = 1.0
+    seconds = max(0.04, min(seconds, 2.0))
+    try:
+        volume = int(volume)
+    except (TypeError, ValueError):
+        volume = 70
+    volume = max(0, min(100, volume))
+    samples = int(VOICE_RATE * seconds)
+    amplitude = 32767.0 * (volume / 100.0) * 0.32
+    half = samples / 2.0
+    fade = max(1, int(VOICE_RATE * 0.012))
+    out = bytearray(samples * 2)
+    for index in range(samples):
+        freq = 523.25 if index < half else 659.25
+        envelope = 1.0
+        if index < fade:
+            envelope = index / fade
+        elif index >= samples - fade:
+            envelope = (samples - 1 - index) / fade
+        value = int(amplitude * envelope * math.sin(2.0 * math.pi * freq * index / VOICE_RATE))
+        struct.pack_into("<h", out, index * 2, max(-32768, min(32767, value)))
+    return bytes(out)
+
+
+def output_volume_class(choice: dict) -> str | None:
+    """Return the saved-volume class for an active route, or None."""
+    kind = choice.get("kind")
+    if kind == "bluetooth" and choice.get("connected") is not False:
+        return "bluetooth"
+    if kind == "device" and choice.get("connected", True) is not False:
+        return "device"
+    return None
+
+
 class NullOutput:
     """Discard reply audio: Muse replies appear on screen only."""
 
@@ -1066,8 +1105,18 @@ def resolve_output(selected: str, devices: list[dict]) -> dict:
         }
     device = by_id.get(selected)
     if device is not None:
-        return {"kind": "device", "id": selected, "label": device["label"]}
-    return {"kind": "device", "id": selected, "label": f"{selected} (not detected)"}
+        return {
+            "kind": "device",
+            "id": selected,
+            "label": device["label"],
+            "connected": True,
+        }
+    return {
+        "kind": "device",
+        "id": selected,
+        "label": f"{selected} (not detected)",
+        "connected": False,
+    }
 
 
 def make_output(choice: dict, on_fail=None):
@@ -1085,7 +1134,10 @@ def make_output(choice: dict, on_fail=None):
         else:
             inner = AplayOutput(bluealsa_device(choice["mac"]))
     elif kind == "device" and choice.get("id"):
-        inner = AplayOutput(str(choice["id"]))
+        if choice.get("connected") is False:
+            inner = NullOutput()
+        else:
+            inner = AplayOutput(str(choice["id"]))
     else:
         inner = NullOutput()
     return ResilientOutput(inner, on_fail=on_fail)
