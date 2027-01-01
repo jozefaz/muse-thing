@@ -142,7 +142,9 @@ meta-muse-thing/           Yocto layer: distro, musegadget + musething recipes,
 kas/musething.yml          kas manifest pinned to yocto-superbird
 scripts/sdk-check.sh       Builds the pinned SDK in a venv; runs contract tests
 Justfile                   sim, test, sdk-check, check, build, shell, flash helpers
+.github/workflows/pages.yml Publish docs/ to GitHub Pages on branch push
 docs/screenshots/          Simulator screenshots at 800×480
+docs/flasher/              Static FlashThing WebUSB flasher page for GitHub Pages
 docs/hardware-validation-runbook.md  Build, flash, device checks, evidence table
 docs/muse-thing-followups.md         Ranked task tracker and prep status
 docs/carthing-ecosystem.md Existing Car Thing code, hardware fit, SDK build chain
@@ -152,7 +154,8 @@ docs/muse-thing-charm-brainstorm.md  Round 2 Muse charm and gadget opportunity b
 
 ## Try it on a computer (simulator)
 
-Requires Python 3.10+ and Node only for the JS syntax check. No pip packages.
+Requires Python 3.10+ and Node only for the JS syntax check and flasher ZIP
+tests. No pip packages.
 
 ```bash
 python3 -m musething --sim --host 0.0.0.0 --port 3000
@@ -383,6 +386,20 @@ superbird-reboot-to-maskrom     # or hold buttons 1+4 while plugging in USB
 flashthing-cli build/tmp/deploy/images/superbird/musething-prod-image-superbird-flashthing.zip
 ```
 
+`docs/flasher/` is a static browser flasher built on FlashThing WebUSB. The
+GitHub Actions workflow in `.github/workflows/pages.yml` publishes `docs/` to
+GitHub Pages on every branch push and on manual runs. It needs no back-end
+server. Set **Settings → Pages → Build and deployment → Source** to **GitHub
+Actions** once. The site redirects from the root to `/flasher/`. The page reads
+a locally selected dev zip, validates its `meta.json`, checks that the
+referenced payload files are present, and flashes the Car Thing in maskrom mode
+from desktop Chrome or Edge. Try it locally:
+
+```bash
+python3 -m http.server 8000 --directory docs
+# open http://127.0.0.1:8000/flasher/
+```
+
 After flashing, the device boots as `musething.local` over USB-CDC-NCM. Connect
 with `ssh root@musething.local` (the BSP sets an empty root password on these
 images; change it if you expose the device).
@@ -469,6 +486,7 @@ when playback is flushed.
 python3 -m unittest discover -s tests -v
 python3 -m compileall -q musething tests
 node --check web/app.js
+node --test tests/flasher-zip.test.mjs tests/flasher-core.test.mjs
 just sdk-check     # optional: build the pinned SDK in a venv, run contract tests
 ```
 
@@ -504,6 +522,12 @@ The default host suite uses only the Python standard library. It covers:
   SSE state/meter/wheel events, and device-mode rejection of input injection;
 - SDK token validation/storage helper, SDK event normalization, hooks, sim
   status, and pairing controller.
+
+`tests/flasher-zip.test.mjs` covers the static flasher ZIP reader: stored and
+deflated entries, streaming reads, ZIP64 archives, missing-file errors,
+zero-size entries, and checksum and size checks. `tests/flasher-core.test.mjs`
+covers `meta.json` validation, FlashThing step rules, step labels, error
+messages, and progress formatters.
 
 `tests/test_sdk_contract.py` adds contract tests that run only when
 `musegadget` is importable; without the SDK they are skipped. With the SDK they

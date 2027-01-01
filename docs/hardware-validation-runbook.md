@@ -7,13 +7,16 @@ flash anything. Commands run in the repo root unless noted.
 Known unknowns on first hardware run: Yocto recipe resolution and rootfs
 headroom, panel/touch/evdev behavior, PDM mic capture, real BlueZ D-Bus backend,
 BlueALSA A2DP playback, BLE Muse pairing sharing the radio with A2DP, USB role
-switch, USB DAC audio, `aplay` chime tail, Muse cloud calls, and OTA.
+switch, browser WebUSB flashing on Windows, USB DAC audio, `aplay` chime tail,
+Muse cloud calls, and OTA.
 
 ## 1. Build host prep
 
-Prerequisites: Linux host with Docker or Podman, `kas-container`, `git`,
-`python3`, and `flashthing-cli` for flashing. `node` is optional for the JS
-syntax check.
+Prerequisites: a Linux host (or WSL2 Ubuntu on Windows, see 1.1) with Docker
+or Podman, `kas-container`, `git`, `python3`, and `flashthing-cli` for native
+flashing. `node` is optional for the JS syntax check and flasher ZIP tests.
+Flashing can also run natively or in a browser on Windows (see Sections 2.3,
+2.4, and 2.6).
 
 ```sh
 cd <repo>
@@ -61,18 +64,235 @@ Expected artifacts:
 - `musething-prod-image-superbird-flashthing.zip`
 - `musething-update-{dev,prod}[-delta]-superbird.swu`
 
-## 2. Flash and get access
+### 1.1 Build on Windows with WSL2
+
+Use WSL2 Ubuntu for the build. `kas-container` expects a Linux shell, bind
+mounts, and a Linux container engine; native Windows is not a good fit for the
+build. Native Windows is fine for flashing (Sections 2.3 and 2.6).
+
+1. Install WSL2 and Ubuntu from an Administrator PowerShell, then reboot and
+   open Ubuntu to create your Linux user:
+
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+
+2. Install Docker Desktop for Windows with the WSL2 backend. In Docker Desktop,
+   open **Settings → Resources → WSL integration**, enable your Ubuntu distro,
+   and apply. In Ubuntu, check that `docker version` works without `sudo`.
+   (Installing Docker Engine inside Ubuntu also works if you prefer.)
+
+3. In Ubuntu, install the build tools and `kas-container`:
+
+   ```sh
+   sudo apt update
+   sudo apt install -y git python3 python3-venv curl ca-certificates
+   curl -fsSL https://raw.githubusercontent.com/siemens/kas/master/kas-container -o /tmp/kas-container
+   sudo install -m 0755 /tmp/kas-container /usr/local/bin/kas-container
+   ```
+
+   Optionally install `just` from https://github.com/casey/just or your distro
+   package. `kas-container build kas/musething.yml` works without it.
+
+4. Clone the repository inside the WSL Linux filesystem, not under `/mnt/c`.
+   Builds are much faster and file permissions are correct there:
+
+   ```sh
+   cd ~
+   git clone <repo-url> muse-thing
+   cd muse-thing
+   git checkout <branch-to-test>
+   ```
+
+   Give WSL enough free disk and memory for Yocto plus Chromium. At least
+   50 GiB free disk and 16 GiB RAM are recommended. If needed, set memory and
+   disk limits in `%USERPROFILE%\.wslconfig` and run `wsl --shutdown`, then
+   reopen Ubuntu.
+
+5. Run preflight and build the dev image:
+
+   ```sh
+   scripts/build-preflight.sh --checks
+   kas-container build kas/musething.yml
+   ```
+
+6. The flash zip is inside WSL at:
+   `build/tmp/deploy/images/superbird/musething-dev-image-superbird-flashthing.zip`.
+   Copy it to Windows for native or browser flashing (Sections 2.3 and 2.6), or
+   flash from WSL with Section 2.4.
+
+## 2. Flash the dev image and get access
 
 Flash the **dev image first** (Weston desktop, VNC, `evtest`, `amixer`, extra
 shell tools). Use prod only after dev checks pass.
 
+### 2.1 Enter maskrom mode
+
+1. Unplug the Car Thing from USB.
+2. Hold presets **1** and **4** together.
+3. While holding them, plug a USB-C **data** cable from the Car Thing into the
+   laptop. Use a direct port or a known-good data hub, not a charge-only cable.
+4. Keep holding until Windows or Linux lists the USB device `1b8e:c003`
+   (Amlogic maskrom). Then release both buttons.
+5. If the device is not detected, unplug it and repeat with another cable or
+   port. Do not unplug or move the device while flashing.
+
+On Windows, after installing the tools in Section 2.3, 2.4, or 2.6, check for
+the maskrom device with:
+
+```powershell
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like '*VID_1B8E&PID_C003*' }
+```
+
+On Linux or WSL, use `lsusb | grep -i 1b8e:c003`.
+
+### 2.2 Flash from Linux
+
 ```sh
-superbird-reboot-to-maskrom
-# or: hold presets 1+4 while plugging USB
+sudo flashthing-cli --setup   # one-time udev rule for USB access
+superbird-reboot-to-maskrom   # only from a booted device shell
+# or hold presets 1+4 while plugging USB
 flashthing-cli build/tmp/deploy/images/superbird/musething-dev-image-superbird-flashthing.zip
 ```
 
-After the device reboots in device mode, connect over USB-C gadget networking:
+If the device is not found or permission is denied after flashing in a fresh
+session, run the flash command with `sudo`. Let the tool finish; the device
+reboots into device mode.
+
+### 2.3 Flash from Windows (native PowerShell)
+
+Use this path when the image was built in WSL2 (Section 1.1) and you want to
+flash directly from Windows.
+
+1. Copy the dev zip from WSL to Windows. In Ubuntu:
+
+   ```sh
+   cp build/tmp/deploy/images/superbird/musething-dev-image-superbird-flashthing.zip \
+      /mnt/c/Users/<your-windows-user>/Downloads/
+   ```
+
+2. Install Rust from https://rustup.rs, open a **new** PowerShell, and install
+   the flasher:
+
+   ```powershell
+   cargo install flashthing-cli
+   flashthing-cli --help
+   ```
+
+3. Put the Car Thing in maskrom mode (Section 2.1). If Windows does not detect
+   it, install the USB driver. FlashThing notes that its Windows driver support
+   is untested; the official suggestion is the Terbium driver script from an
+   Administrator PowerShell:
+
+   ```powershell
+   irm https://driver.terbium.app/get | iex
+   ```
+
+   Replug the Car Thing in maskrom mode after installing the driver.
+
+4. Flash the dev image:
+
+   ```powershell
+   flashthing-cli $env:USERPROFILE\Downloads\musething-dev-image-superbird-flashthing.zip
+   ```
+
+   If it reports `could not find device`, check the maskrom entry, try a direct
+   USB port, confirm the device appears with the PowerShell check in Section
+   2.1, and make sure no other program is using the device.
+
+5. Wait until `done!` appears. The device reboots into device mode. Unplug and
+   replug USB if it does not restart by itself. Do not unplug during the write.
+
+### 2.4 Flash from WSL2 with usbipd-win
+
+WSL2 cannot see USB devices by default. Forward the Car Thing from Windows to
+WSL with `usbipd-win` (Windows 11 and current Windows 10).
+
+1. In an Administrator PowerShell, install `usbipd-win`, then close and reopen
+   the terminal:
+
+   ```powershell
+   winget install --exact --interactive dorssel.usbipd-win
+   ```
+
+2. Put the Car Thing in maskrom mode (Section 2.1).
+3. In an Administrator PowerShell, list USB devices and find the BusID for the
+   Amlogic device or `1b8e:c003`:
+
+   ```powershell
+   usbipd list
+   ```
+
+4. Share the device once, then attach it to WSL:
+
+   ```powershell
+   usbipd bind --busid <BUSID>
+   usbipd attach --wsl --busid <BUSID> --auto-attach
+   ```
+
+   `bind` is a one-time step for that port/device. `--auto-attach` reconnects
+   the device if it resets or re-enumerates during flashing. On older
+   `usbipd-win` versions without that flag, omit it and run `usbipd attach`
+   again if the device disappears.
+
+5. In Ubuntu, install USB tools and libusb, confirm the device is visible, then
+   install the flasher:
+
+   ```sh
+   sudo apt install -y usbutils libusb-1.0-0 libusb-1.0-0-dev pkg-config build-essential
+   lsusb | grep -i 1b8e:c003
+   ```
+
+   Install Rust if `cargo` is missing (`curl https://sh.rustup.rs -sSf | sh`,
+   then source `$HOME/.cargo/env`), then:
+
+   ```sh
+   cargo install flashthing-cli
+   sudo flashthing-cli --setup
+   ```
+
+6. Flash from the repo root in Ubuntu:
+
+   ```sh
+   flashthing-cli build/tmp/deploy/images/superbird/musething-dev-image-superbird-flashthing.zip
+   ```
+
+   If permission is denied, use `sudo flashthing-cli` with the same path. If
+   the device drops out during the write, run `usbipd list` in PowerShell and
+   attach it again.
+
+7. After `done!`, release the device from WSL so Windows can use the USB
+   network gadget:
+
+   ```powershell
+   usbipd detach --busid <BUSID>
+   ```
+
+   The device may reset and detach by itself. Detach if it is still attached.
+
+### 2.5 USB network and SSH on Windows after first boot
+
+After the dev image boots in device mode, the Car Thing exposes its USB-C
+gadget network. Windows normally creates a new USB Ethernet/RNDIS adapter.
+
+```powershell
+Get-NetAdapter
+ipconfig
+ssh root@musething.local
+```
+
+- Wait for Windows to finish driver setup and DHCP on the new adapter. If the
+  `.local` name does not resolve, run `ipconfig` and look for the USB adapter's
+  IPv4 address and gateway; try the device address (`ssh root@<ip>`) from that
+  subnet.
+- Windows' built-in OpenSSH client works in PowerShell. The image sets an empty
+  root password; set one with `passwd` if the device is reachable by others.
+- If the device is still attached through `usbipd`, Windows cannot see the
+  network adapter. Run `usbipd detach --busid <BUSID>` first.
+- If Windows does not bind the CDC-NCM gadget, connect a UART adapter and use a
+  serial terminal, or test from a Linux host. Record this in the evidence table.
+
+On Linux or WSL2 with a directly visible USB network interface, use:
 
 ```sh
 ssh root@musething.local
@@ -83,6 +303,164 @@ ssh root@musething.local
 Host mode removes USB gadget SSH. Keep a UART adapter connected or a USB
 Ethernet adapter on a powered hub ready before switching roles. If the network
 name does not resolve, find the address on the host USB interface or use UART.
+
+### 2.6 Flash from a browser (WebUSB)
+
+The static page in `docs/flasher/` uses FlashThing WebUSB. It reads a locally
+selected dev image zip in the browser, validates `meta.json`, checks that its
+payload files are present, and flashes the Car Thing in maskrom mode. It needs
+no back-end server. Open it on GitHub Pages (the workflow
+`.github/workflows/pages.yml` publishes `docs/`; set the Pages source to
+**GitHub Actions**) or serve `docs/` locally:
+
+```sh
+python3 -m http.server 8000 --directory docs
+# open http://127.0.0.1:8000/flasher/ in desktop Chrome or Edge
+```
+
+Use an HTTPS URL or localhost. On Linux, add a udev rule for browser USB
+access. For the Windows test with a real Car Thing, follow Section 2.6.1.
+
+#### 2.6.1 Test the browser flasher on Windows
+
+Use a Windows laptop with desktop Chrome or Edge and a real Car Thing. Record
+the outcome in Section 2.6.2.
+
+1. **Prepare the dev image zip.** Build it on WSL2 (Section 1.1) and copy it to
+   Windows. In Ubuntu:
+
+   ```sh
+   cp build/tmp/deploy/images/superbird/musething-dev-image-superbird-flashthing.zip \
+      /mnt/c/Users/<your-windows-user>/Downloads/
+   ```
+
+   In PowerShell, record the file hash:
+
+   ```powershell
+   Get-FileHash "$env:USERPROFILE\Downloads\musething-dev-image-superbird-flashthing.zip" -Algorithm SHA256
+   ```
+
+2. **Open the flasher page.** In Chrome or Edge, open the GitHub Pages site
+   from the workflow, or serve `docs/` locally from the repository root:
+
+   ```powershell
+   py -m http.server 8000 --directory docs
+   # open http://localhost:8000/flasher/
+   ```
+
+   Check that the status chip says **WebUSB ready**. If it says **WebUSB
+   unavailable**, use Chrome or Edge over HTTPS or localhost.
+
+3. **Select the dev zip.** Click **Select image ZIP** (or drop the zip on the
+   box) and choose `musething-dev-image-superbird-flashthing.zip`. Wait for
+   **Image checked. Put the Car Thing in maskrom mode, then click Flash Car
+   Thing.** Check the Image, Version, Description, Steps, and Payload rows.
+   **Flash Car Thing** is now enabled.
+
+4. **Enter maskrom mode.** Follow Section 2.1: unplug USB, hold presets **1**
+   and **4**, plug the USB-C data cable into the laptop, keep holding until
+   Windows lists `1b8e:c003`, then release both buttons. Check in PowerShell:
+
+   ```powershell
+   Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like '*VID_1B8E&PID_C003*' }
+   ```
+
+   Expected: one present device. If the list is empty, try another USB-C data
+   cable or port and repeat this step.
+
+5. **Install the Windows USB driver once.** With the Car Thing connected in
+   maskrom mode, open an Administrator PowerShell and run the Terbium driver
+   script (same as Section 2.3):
+
+   ```powershell
+   irm https://driver.terbium.app/get | iex
+   ```
+
+   Follow the script prompts and click **Done** if it shows that button. Replug
+   the Car Thing in maskrom mode after the driver installs, then repeat the
+   `Get-PnpDevice` check from step 4. Skip this step if you already installed
+   the Terbium driver; if the browser cannot see the device in step 6, return
+   here.
+
+   FlashThing notes that Windows driver support is untested. If the browser
+   still cannot see the device, check Device Manager for a driver error and
+   repeat this step. Close `flashthing-cli`, other flasher tabs, and any other
+   program that can claim the Car Thing.
+
+6. **Start the flash and allow USB access.** Click **Flash Car Thing**. When
+   **Allow USB access** appears, click **Choose Car Thing**. In the browser
+   dialog, choose **GX-CHIP** (the maskrom device with USB ID `1b8e:c003`; the
+   label can differ) and click **Connect**.
+
+   The device then resets into burn mode. If the page shows **Reconnect the
+   Car Thing**, click **Reconnect Car Thing**. In the browser dialog choose
+   **unknown device from Amlogic, Inc** (or the entry with USB ID
+   `1b8e:c003`) and click **Connect**. If the page reconnects by itself,
+   continue. Keep the Car Thing connected and this tab open.
+
+   If the browser dialog closes without a choice, click **Choose Car Thing**
+   again.
+
+7. **Watch the progress.** The page shows the step, percent, rate, and activity
+   log. Do not unplug the Car Thing, close the tab, or start another flasher
+   while the bar moves. Wait for **Flash complete.** and 100%.
+
+8. **Confirm the first boot.** The Car Thing restarts in device mode. If it
+   does not reconnect by itself, unplug and replug USB. Wait for the Windows
+   USB network adapter (Section 2.5), then connect:
+
+   ```powershell
+   ssh root@musething.local
+   ```
+
+   If `.local` does not resolve, use the USB adapter's IPv4 address from
+   `ipconfig` as described in Section 2.5. On the device, run:
+
+   ```sh
+   musething-doctor
+   ```
+
+   Expected: SSH works and the doctor has no FAIL lines.
+
+9. **If the flash stops.** Capture the red message under **Flash stopped.** and
+   the activity log. Then click **Try again**, **Flash Car Thing**, and
+   **Choose Car Thing** for the retry:
+   - **Cancelled**: put the Car Thing in maskrom mode, then retry.
+   - **Car Thing not found** or **not in maskrom mode**: unplug, hold presets
+     1+4, and plug USB again before the retry. Handle the **Reconnect the Car
+     Thing** prompt if it appears.
+   - **WebUSB unavailable**: use desktop Chrome or Edge over HTTPS or localhost.
+   - **USB access or claim error**: close other flasher tabs and tools, check
+     the Terbium driver, and replug in maskrom mode. If you used older flashing
+     tools before, uninstall any old **GX-CHIP** or **WorldCup** driver in
+     Device Manager and run the driver script again.
+   - **Lost connection**: keep the device connected if possible and re-enter
+     maskrom mode before the retry. If it still fails, reflash the last good
+     zip with Section 2.3, 2.4, or 2.6.
+
+#### 2.6.2 Record the Windows browser flasher result
+
+Fill this table after the run. Save screenshots and a copy of the activity log
+outside `docs/` (for example in `.run/evidence/<date>/`), or attach them to the
+PR/notes. Files under `docs/` are published to GitHub Pages.
+
+| Field | Result |
+| --- | --- |
+| Date and tester | |
+| Windows version and laptop | |
+| Browser and version | |
+| Page URL | |
+| Dev zip path and SHA-256 | |
+| Dev zip passed the page check (image details shown) | |
+| Terbium driver script run (yes/no) | |
+| `Get-PnpDevice` found `1b8e:c003` | |
+| Browser chooser showed `GX-CHIP` / the Amlogic device | |
+| Page reached **Flash complete.** at 100% | |
+| Reconnect prompt handled (yes/no/not shown) | |
+| Device rebooted and SSH worked | |
+| `musething-doctor` result | |
+| Overall result (Pass/Fail) | Pending (run Section 2.6.1) |
+| Notes, error text, log/screenshot path | |
 
 ## 3. First boot and service checks
 
@@ -255,13 +633,15 @@ not test OTA in host mode or with a failing speaker.
 - If role switch breaks access: UART login, `superbird-usb-role persist device`,
   reboot.
 - If an OTA or image fails to boot: enter maskrom (hold presets 1+4 while
-  plugging USB) and reflash the last good flashthing zip.
+  plugging USB) and reflash the last good flashthing zip. On Windows, use
+  Section 2.3, 2.4, or 2.6 and detach `usbipd` before checking USB networking.
 - Keep stock firmware and the last good dev/prod zip available before testing.
 
 ## Evidence table
 
-Fill this in for the actual run. Save logs under `docs/evidence/<date>/` or
-attach paths in the PR/notes.
+Fill this in for the actual run. Save logs outside `docs/` (for example in
+`.run/evidence/<date>/`) or attach paths in the PR/notes. Files under `docs/`
+are published to GitHub Pages.
 
 | Check | Command / action | Expected | Result | Log path |
 | --- | --- | --- | --- | --- |
@@ -270,6 +650,7 @@ attach paths in the PR/notes.
 | Rootfs headroom | build size report | fits 516 MiB slot | | |
 | Kernel config | grep built `.config` | both options `=y` | | |
 | Flash dev image | `flashthing-cli …dev…zip` | boots | | |
+| Browser flasher | Section 2.6.1 on Windows; record in Section 2.6.2 | flashes dev zip; boots; doctor passes | Pending | |
 | Service health | `systemctl status …` | active | | |
 | Doctor | `musething-doctor` | no FAIL | | |
 | Panel/touch | visual/tap check | 800x480, taps work | | |

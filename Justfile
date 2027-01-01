@@ -11,6 +11,10 @@ sim *args="--host 0.0.0.0 --port 3000":
 test:
   python3 -m unittest discover -s tests -v
 
+# Run the flasher ZIP reader and page logic tests
+flasher-test:
+  node --test tests/flasher-zip.test.mjs tests/flasher-core.test.mjs
+
 # Fetch the pinned Muse SDK, build it in a venv, run the SDK contract tests
 sdk-check:
   sh scripts/sdk-check.sh

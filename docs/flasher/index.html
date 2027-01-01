@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Flash a Muse Thing dev image to a Spotify Car Thing in maskrom mode from your browser with WebUSB. No server, no upload.">
+  <title>Muse Thing Web Flasher</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./flasher.css">
+</head>
+<body>
+<div class="page">
+  <header class="site-header">
+    <a class="brand" href="https://github.com/jozefaz/muse-thing" aria-label="Muse Thing on GitHub">
+      <span class="brand-mark" aria-hidden="true"><span></span></span>
+      <span class="brand-name">MUSE<b>THING</b></span>
+      <span class="brand-tag">Web flasher</span>
+    </a>
+    <nav class="header-links" aria-label="Project links">
+      <a href="https://github.com/jozefaz/muse-thing/blob/main/docs/hardware-validation-runbook.md">Runbook</a>
+      <a href="https://github.com/jozefaz/muse-thing">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="intro" aria-labelledby="page-title">
+      <p class="eyebrow">MASKROM · WEBUSB · NO SERVER</p>
+      <h1 id="page-title">Flash Muse Thing <span>from your browser.</span></h1>
+      <p class="lede">Choose a local dev image ZIP and write it to a Spotify Car Thing in maskrom mode over USB. The image stays on this computer and is never uploaded.</p>
+      <div class="chips" aria-label="Requirements">
+        <span class="chip" id="support-chip"><i aria-hidden="true"></i><span id="support-text">Checking browser…</span></span>
+        <span class="chip">Desktop Chrome or Edge</span>
+        <span class="chip">FlashThing WebUSB 0.6.0</span>
+      </div>
+    </section>
+
+    <div id="browser-warning" class="notice" role="alert" hidden>
+      <strong>WebUSB is not available in this browser.</strong>
+      <span>Open this page in desktop Chrome or Edge over HTTPS or localhost. Firefox, Safari, and phones cannot flash the Car Thing.</span>
+    </div>
+
+    <div class="grid">
+      <section class="card" aria-labelledby="image-heading">
+        <div class="card-head">
+          <span class="step-num" aria-hidden="true">1</span>
+          <div>
+            <h2 id="image-heading">Choose the dev image</h2>
+            <p>Pick <code>musething-dev-image-superbird-flashthing.zip</code> from your build output.</p>
+          </div>
+        </div>
+
+        <label class="dropzone" id="dropzone" for="image-file">
+          <input class="sr-only" id="image-file" type="file" accept=".zip,application/zip">
+          <span class="drop-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 16V4M7.5 8.5 12 4l4.5 4.5M4 15.5v3A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5v-3"/></svg>
+          </span>
+          <span class="drop-title" id="file-title">Select image ZIP</span>
+          <span class="drop-sub" id="file-sub">Read in this tab. Nothing is uploaded.</span>
+        </label>
+        <p id="file-error" class="error-text" role="alert" hidden></p>
+
+        <div id="image-details" class="image-details" hidden>
+          <div class="detail-row"><span>Image</span><strong id="meta-name">—</strong></div>
+          <div class="detail-row"><span>Version</span><strong id="meta-version">—</strong></div>
+          <div class="detail-row"><span>Description</span><strong id="meta-desc">—</strong></div>
+          <div class="detail-row"><span>Steps</span><strong id="meta-steps">—</strong></div>
+          <div class="detail-row"><span>Payload</span><strong id="meta-payload">—</strong></div>
+          <button class="link-btn" id="clear-file" type="button">Remove file</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="device-heading">
+        <div class="card-head">
+          <span class="step-num" aria-hidden="true">2</span>
+          <div>
+            <h2 id="device-heading">Put the Car Thing in maskrom</h2>
+            <p>FlashThing needs the Amlogic boot ROM USB mode.</p>
+          </div>
+        </div>
+
+        <ol class="steps-list">
+          <li>Unplug the Car Thing from USB.</li>
+          <li>Hold presets <kbd>1</kbd> and <kbd>4</kbd> together.</li>
+          <li>While holding them, plug a USB-C <strong>data</strong> cable into this computer.</li>
+          <li>Release the buttons when the computer sees <code>1b8e:c003</code>.</li>
+        </ol>
+        <p class="hint">Keep the device connected and this tab open during the flash. On Windows, you may need the <a href="https://driver.terbium.app/get">Terbium USB driver</a>. On Linux, add a udev rule for browser USB access.</p>
+      </section>
+    </div>
+
+    <section class="card run-card" aria-labelledby="flash-heading">
+      <div class="run-top">
+        <div>
+          <h2 id="flash-heading">Flash</h2>
+          <p id="status-text" role="status" aria-live="polite">Choose a dev image ZIP to begin.</p>
+        </div>
+        <button id="start-btn" class="primary-btn" type="button" disabled>Flash Car Thing</button>
+      </div>
+
+      <div id="gesture-panel" class="gesture-panel" hidden role="group" aria-labelledby="gesture-title" aria-describedby="gesture-text" aria-live="polite">
+        <div>
+          <strong id="gesture-title">Allow USB access</strong>
+          <p id="gesture-text">Click the button, then choose the Car Thing (GX-CHIP or 1b8e:c003) in the browser dialog.</p>
+        </div>
+        <div class="gesture-actions">
+          <button id="gesture-btn" class="primary-btn" type="button">Choose Car Thing</button>
+          <button id="gesture-cancel" class="link-btn" type="button">Cancel</button>
+        </div>
+      </div>
+
+      <div id="progress-panel" class="progress-panel" hidden>
+        <div class="progress-head">
+          <span id="stage-text">Preparing…</span>
+          <span id="progress-percent">0%</span>
+        </div>
+        <div class="progress-track" id="progress-track" role="progressbar" aria-label="Flash progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+        <div class="progress-meta">
+          <span id="progress-step">Waiting for device</span>
+          <span id="progress-rate"></span>
+        </div>
+      </div>
+
+      <div id="done-panel" class="result-panel result-ok" hidden>
+        <strong>Flash complete.</strong>
+        <p>The Car Thing will restart in device mode. Unplug and replug USB if it does not reconnect, then run <code>musething-doctor</code> over SSH.</p>
+        <button id="again-btn" class="secondary-btn" type="button">Flash another image</button>
+      </div>
+
+      <div id="error-panel" class="result-panel result-error" hidden role="alert">
+        <strong>Flash stopped.</strong>
+        <p id="run-error-text"></p>
+        <button id="retry-btn" class="secondary-btn" type="button">Try again</button>
+      </div>
+
+      <details class="log-details" id="log-details">
+        <summary>Activity log <span id="log-count">0</span></summary>
+        <ol id="log-list" class="log-list" aria-live="off"></ol>
+      </details>
+    </section>
+
+    <section class="notes" aria-labelledby="notes-heading">
+      <h2 id="notes-heading">Before you flash</h2>
+      <ul>
+        <li>Use the <strong>dev image</strong> for the first flash. Keep a known-good ZIP for recovery.</li>
+        <li>Do not unplug the Car Thing or close this tab while the progress bar is moving.</li>
+        <li>This page talks to the device directly through WebUSB. It sends no image data to any server.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>Muse Thing static flasher. FlashThing WebUSB 0.6.0 is licensed under MIT; see <a href="./vendor/flashthing/LICENSE">the license</a>.</p>
+    <p>After flashing, follow the <a href="https://github.com/jozefaz/muse-thing/blob/main/docs/hardware-validation-runbook.md">hardware validation runbook</a>.</p>
+  </footer>
+</div>
+<script type="module" src="./flasher.js"></script>
+</body>
+</html>
